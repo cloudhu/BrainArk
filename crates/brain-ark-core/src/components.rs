@@ -16,6 +16,10 @@ pub struct SensoryInput;
 pub struct Destroyed;
 
 /// 膜电位与不应期状态。
+///
+/// 膜时间常数是**逐神经元**的：锥体细胞与中间神经元的积分速度差一个量级，
+/// 这是快放电中间神经元能跟踪输入包络、从而给出分裂式抑制的物理前提。
+/// 若全网络共用一个时间常数，快慢细胞的行为差异就无从表达。
 #[derive(Component, Debug, Clone)]
 pub struct Membrane {
     /// 当前膜电位（mV）。
@@ -26,16 +30,39 @@ pub struct Membrane {
     pub threshold: f32,
     /// 剩余不应期（s）。
     pub refractory_left: f32,
+    /// 膜时间常数（s）。
+    pub tau: f32,
+    /// 不应期时长（s）。
+    pub refractory: f32,
 }
 
+/// 锥体细胞的默认膜时间常数（s）。
+pub const TAU_PYRAMIDAL: f32 = 0.02;
+/// 快放电（PV）中间神经元的默认膜时间常数（s）。
+pub const TAU_PV: f32 = 0.008;
+/// 生长抑素（SST）中间神经元的默认膜时间常数（s）。
+pub const TAU_SST: f32 = 0.015;
+
 impl Membrane {
-    /// 以给定静息电位和阈值创建膜。
+    /// 以给定静息电位和阈值创建膜，时间常数取锥体细胞默认值。
     pub fn new(resting: f32, threshold: f32) -> Self {
+        Self::with_cell(resting, threshold, TAU_PYRAMIDAL, 0.005)
+    }
+
+    /// 以给定静息电位、阈值与时间常数创建膜。
+    pub fn with_tau(resting: f32, threshold: f32, tau: f32) -> Self {
+        Self::with_cell(resting, threshold, tau, 0.005)
+    }
+
+    /// 指定全部膜参数的构造函数。
+    pub fn with_cell(resting: f32, threshold: f32, tau: f32, refractory: f32) -> Self {
         Self {
             potential: resting,
             resting,
             threshold,
             refractory_left: 0.0,
+            tau,
+            refractory,
         }
     }
 }
@@ -49,6 +76,33 @@ pub enum Kind {
     Inhibitory,
     /// 调制性（多巴胺能）。
     Modulatory,
+}
+
+/// 抑制性中间神经元的亚型。
+///
+/// 两类细胞的分工来自解剖学而非建模便利：
+///
+/// - **PV（小清蛋白）篮状细胞**终止于锥体细胞的胞体周围，接收局部锥体细胞的
+///   兴奋输入后快速回馈抑制。它按**兴奋总量**分配抑制，因此实现的是分裂式
+///   归一化（divisive normalization），不是简单减法。
+/// - **SST（生长抑素）细胞**终止于锥体细胞的远端树突，跨功能柱分布。它介导
+///   跨特征的周边抑制，把相邻特征通道推开，从而放大特征间的对比。
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterneuronKind {
+    /// 快放电篮状细胞：胞体周围抑制。
+    Pv,
+    /// 树突靶向细胞：跨特征抑制。
+    Sst,
+}
+
+impl InterneuronKind {
+    /// 返回该亚型的短标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Pv => "PV",
+            Self::Sst => "SST",
+        }
+    }
 }
 
 /// 脑区归属。

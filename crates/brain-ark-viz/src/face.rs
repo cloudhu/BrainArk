@@ -27,13 +27,21 @@ pub const CHANNEL_FEATURES: [Feature; 7] = [
 
 /// 身份判定阈值（融合相似度）。
 ///
-/// 由 6 个合成身份 × 3 个样本（135 个异人样本对 / 18 个同人样本对）标定：
-/// 阈值 0.82 时 TPR = 1.000、FPR = 0.067。**未经真实照片验证**，
+/// 由 6 个合成身份 × 3 个样本（18 个同人样本对 / 135 个异人样本对）标定，
+/// 在抑制性中间神经元开启的条件下取 0.66：TPR = 1.000、FPR = 0.052。
+///
+/// 两类样本仍有重叠（同人最低 0.694，异人最高 0.741），因此不存在能完全分开
+/// 的阈值，0.66 是「TPR 保持 1.0 前提下 FPR 最低」的位置。**未经真实照片验证**，
 /// 真实数据上的最优阈值必然不同。
-pub const SAME_PERSON_THRESHOLD: f32 = 0.82;
+pub const SAME_PERSON_THRESHOLD: f32 = 0.66;
 
 /// 仿真嵌入 L1 距离的尺度：距离等于该值时相似度为 0.5。
-const EMBEDDING_SCALE: f32 = 12.0;
+///
+/// 取值必须随网络动力学重新标定。加入抑制性中间神经元后，嵌入距离整体放大约
+/// 一倍（同人 L1 0.65 → 1.35），沿用旧尺度 12 会让同人与异人分别映射到 0.949
+/// 与 0.902——相差 0.047，仿真项在判定中几乎不起作用。现按「同人平均距离的
+/// 2 倍」取 2.5，使同人落在 0.67 附近、异人落在 0.38 附近。
+const EMBEDDING_SCALE: f32 = 2.5;
 
 /// 图像特征 L1 距离的尺度：距离等于该值时相似度为 0.5。
 const IMAGE_SCALE: f32 = 0.012;
@@ -353,13 +361,14 @@ pub fn extract_features(path: &Path) -> Result<FaceFeatures, String> {
 }
 
 /// 构建一个用于身份比对的仿真实例。
-fn build_instance(seed: u64) -> (App, BrainHandles) {
+fn build_instance(seed: u64, interneurons: bool) -> (App, BrainHandles) {
     let mut app = App::new();
     app.add_plugins(BrainPlugin);
     let config = BrainConfig {
         seed,
         face_patch: 6,
         cortical: 4,
+        interneurons,
         ..BrainConfig::default()
     };
     let handles = build_brain(app.world_mut(), &config);
@@ -476,7 +485,7 @@ fn present(app: &mut App, handles: &BrainHandles, features: &FaceFeatures) -> Fa
 
 /// 用 Brain Ark 仿真把单个图像特征转化为身份签名（新建一个实例）。
 pub fn simulate(features: &FaceFeatures, seed: u64) -> FaceSignature {
-    let (mut app, handles) = build_instance(seed);
+    let (mut app, handles) = build_instance(seed, true);
     present(&mut app, &handles, features)
 }
 
@@ -491,9 +500,22 @@ pub fn simulate_pair(
     b: &FaceFeatures,
     seed: u64,
 ) -> (FaceSignature, FaceSignature) {
-    let (mut app_a, handles_a) = build_instance(seed);
+    simulate_pair_with(a, b, seed, true)
+}
+
+/// 与 [`simulate_pair`] 相同，但可关闭抑制性中间神经元，用于消融对照。
+///
+/// 比对质量若在关闭抑制后不变，说明中间神经元在身份判别上并未起作用；
+/// 没有这条对照，就无法排除「加了部件但指标没动」的情况。
+pub fn simulate_pair_with(
+    a: &FaceFeatures,
+    b: &FaceFeatures,
+    seed: u64,
+    interneurons: bool,
+) -> (FaceSignature, FaceSignature) {
+    let (mut app_a, handles_a) = build_instance(seed, interneurons);
     let first = present(&mut app_a, &handles_a, a);
-    let (mut app_b, handles_b) = build_instance(seed);
+    let (mut app_b, handles_b) = build_instance(seed, interneurons);
     let second = present(&mut app_b, &handles_b, b);
     (first, second)
 }

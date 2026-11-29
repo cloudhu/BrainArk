@@ -3,8 +3,8 @@
 use bevy_ecs::{entity::Entity, prelude::*, world::World};
 
 use crate::components::{
-    Activity, Destroyed, Drive, FeatureTuning, Glial, Membrane, Modality, Pacemaker, Plasticity,
-    PlasticityRule, Region, SensoryInput, Synapses,
+    Activity, Destroyed, Drive, FeatureTuning, Glial, Kind, Membrane, Modality, Pacemaker,
+    Plasticity, PlasticityRule, Region, SensoryInput, Synapses,
 };
 use crate::resources::{
     BrainClock, Metrics, Neurochemicals, PendingSpike, SimConfig, SpikeQueue, StimulusQueue,
@@ -59,7 +59,6 @@ pub fn integrate_and_fire(
     mut metrics: ResMut<Metrics>,
 ) {
     let modulation = 1.0 + neuro.dopamine;
-    let leak = cfg.leak_ratio();
     for (mut membrane, mut activity, plasticity, synapses, drive) in neurons.iter_mut() {
         membrane.refractory_left = (membrane.refractory_left - cfg.dt).max(0.0);
         if membrane.refractory_left > 0.0 {
@@ -77,6 +76,7 @@ pub fn integrate_and_fire(
             None => 0.0,
         };
         membrane.potential += current;
+        let leak = cfg.leak_ratio_for(membrane.tau);
         membrane.potential += (membrane.resting - membrane.potential) * leak;
 
         if membrane.potential < membrane.threshold {
@@ -90,25 +90,33 @@ pub fn integrate_and_fire(
         }
         if let Some(synapses) = synapses {
             for synapse in &synapses.outgoing {
-                spikes.pending.push(PendingSpike {
-                    target: synapse.target,
-                    charge: synapse.weight
-                        * synapse.transmitter.scale()
-                        * cfg.spike_charge
-                        * modulation,
-                    arrive_at: clock.time + synapse.delay,
-                });
+                let charge =
+                    synapse.weight * synapse.transmitter.scale() * cfg.spike_charge * modulation;
+                spikes.pending.push(PendingSpike::new(
+                    synapse.target,
+                    charge,
+                    clock.time + synapse.delay,
+                ));
             }
         }
         membrane.potential = membrane.resting;
-        membrane.refractory_left = cfg.refractory;
+        membrane.refractory_left = membrane.refractory;
     }
 }
 
 /// 按传导延迟投递脉冲到突触后膜。
+///
+/// 兴奋性输入直接抬高膜电位；抑制性输入则**按电导**作用，把膜电位拉向 GABA
+/// 反转电位。两者的区别是本质性的：
+///
+/// - 负电流叠加会让强抑制把电位推到 −100 mV 以下，此后需要几十个 tick 才能
+///   爬回阈值，网络多出一个「死态」；
+/// - 电导形式下抑制电流随膜电位自动减弱（`E_Cl - V` 逼近 0），电位不会低于
+///   反转电位，抑制强度只压缩响应幅度、不改变工作点，这才是分裂式归一化。
 pub fn deliver_spikes(
     mut spikes: ResMut<SpikeQueue>,
     clock: Res<BrainClock>,
+    cfg: Res<SimConfig>,
     mut neurons: Query<&mut Membrane, Without<Destroyed>>,
     mut metrics: ResMut<Metrics>,
 ) {
@@ -120,7 +128,12 @@ pub fn deliver_spikes(
             continue;
         }
         if let Ok(mut membrane) = neurons.get_mut(spike.target) {
-            membrane.potential += spike.charge;
+            if spike.inhibitory {
+                let conductance = cfg.inhibitory_conductance(spike.charge);
+                membrane.potential += (cfg.e_rev_inhibitory - membrane.potential) * conductance;
+            } else {
+                membrane.potential += spike.charge;
+            }
             metrics.delivered += 1;
         }
     }
@@ -207,18 +220,23 @@ pub fn region_dynamics(
     for (entity, pacemaker) in pacemakers.iter() {
         let period_ticks = (pacemaker.period / cfg.dt).max(1.0) as u64;
         if clock.tick.is_multiple_of(period_ticks) {
-            spikes.pending.push(PendingSpike {
-                target: entity,
-                charge: cfg.pacemaker_charge,
-                arrive_at: clock.time,
-            });
+            spikes.pending.push(PendingSpike::with_kind(
+                entity,
+                cfg.pacemaker_charge,
+                false,
+                clock.time,
+            ));
         }
     }
 }
 
 /// 胶质清除与激活率稳态。
+///
+/// 稳态只作用于锥体细胞。中间神经元的兴奋性稳态可塑性走另一套机制（依赖
+/// 突触后放电率的 iSTDP），把它一起拉进「按平均激活率调整静息电位」的循环里，
+/// 会让 PV 细胞的阈值实际漂移，抑制强度随之不受控。
 pub fn homeostasis(
-    mut neurons: Query<(&mut Membrane, &Activity), Without<Destroyed>>,
+    mut neurons: Query<(&mut Membrane, &Activity, &Kind), Without<Destroyed>>,
     mut neuro: ResMut<Neurochemicals>,
     glia: Query<&Glial>,
     cfg: Res<SimConfig>,
@@ -230,7 +248,10 @@ pub fn homeostasis(
     neuro.gaba *= 1.0 - clearance;
     neuro.glutamate *= 1.0 - clearance;
 
-    for (mut membrane, activity) in neurons.iter_mut() {
+    for (mut membrane, activity, kind) in neurons.iter_mut() {
+        if *kind != Kind::Excitatory {
+            continue;
+        }
         let error = activity.trace - cfg.homeostasis_target;
         membrane.resting = (membrane.resting - error * cfg.homeostasis_rate).clamp(-90.0, -40.0);
     }

@@ -1,6 +1,6 @@
 //! 阈值标定：合成身份集上测量同人/异人相似度分布。
 
-use brain_ark_viz::face::{compare, extract_features_from_image, simulate_pair};
+use brain_ark_viz::face::{compare, extract_features_from_image, simulate_pair_with};
 use image::{DynamicImage, GrayImage, Luma};
 
 fn ellipse(img: &mut GrayImage, cx: i32, cy: i32, rx: i32, ry: i32, value: u8, bg: u8) {
@@ -68,6 +68,15 @@ fn main() {
         }
     }
 
+    // 消融对照：同一批样本、同一阈值扫描，只切换抑制性中间神经元。
+    for interneurons in [false, true] {
+        println!("========== interneurons={interneurons} ==========");
+        evaluate(&samples, interneurons);
+        println!();
+    }
+}
+
+fn evaluate(samples: &[(u32, brain_ark_viz::face::FaceFeatures)], interneurons: bool) {
     let mut same = Vec::new();
     let mut diff = Vec::new();
     let mut d_img_same = Vec::new();
@@ -76,7 +85,7 @@ fn main() {
     let mut d_sim_diff = Vec::new();
     for i in 0..samples.len() {
         for j in (i + 1)..samples.len() {
-            let (sa, sb) = simulate_pair(&samples[i].1, &samples[j].1, 42);
+            let (sa, sb) = simulate_pair_with(&samples[i].1, &samples[j].1, 42, interneurons);
             let result = compare(&sa, &sb);
             let l1 = |a: &[f32], b: &[f32]| -> f32 {
                 a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
@@ -123,15 +132,16 @@ fn main() {
         d_img_diff.iter().copied().fold(f32::MAX, f32::min)
     );
     println!(
-        "L1 embed: same mean={:.4} max={:.4} | diff mean={:.4} min={:.4}",
+        "L1 embed: same mean={:.4} max={:.4} | diff mean={:.4} min={:.4}  ratio={:.2}",
         d_sim_same.iter().sum::<f32>() / d_sim_same.len() as f32,
         d_sim_same.iter().copied().fold(0.0f32, f32::max),
         d_sim_diff.iter().sum::<f32>() / d_sim_diff.len() as f32,
-        d_sim_diff.iter().copied().fold(f32::MAX, f32::min)
+        d_sim_diff.iter().copied().fold(f32::MAX, f32::min),
+        (d_sim_diff.iter().sum::<f32>() / d_sim_same.iter().sum::<f32>()).max(0.0)
     );
 
     println!("threshold sweep:");
-    for threshold in [0.70_f32, 0.75, 0.80, 0.85, 0.88, 0.90, 0.92, 0.94] {
+    for threshold in [0.62_f32, 0.66, 0.70, 0.75, 0.80, 0.85, 0.88] {
         let tp = same.iter().filter(|v| **v >= threshold).count();
         let fp = diff.iter().filter(|v| **v >= threshold).count();
         println!(

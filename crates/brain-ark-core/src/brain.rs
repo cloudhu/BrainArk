@@ -5,11 +5,27 @@ use std::collections::HashMap;
 use bevy_ecs::{entity::Entity, world::World};
 
 use crate::components::{
-    Activity, CorticalArea, CorticalLayer, Drive, FacePatchId, Feature, FeatureTuning, Glial, Kind,
-    Membrane, Modality, Neuron, Pacemaker, Plasticity, PlasticityRule, Region, SensoryInput,
-    Spatial, Synapse, Synapses, Transmitter,
+    Activity, CorticalArea, CorticalLayer, Drive, FacePatchId, Feature, FeatureTuning, Glial,
+    InterneuronKind, Kind, Membrane, Modality, Neuron, Pacemaker, Plasticity, PlasticityRule,
+    Region, SensoryInput, Spatial, Synapse, Synapses, TAU_PV, TAU_SST, Transmitter,
 };
 use crate::resources::SimRng;
+
+/// 每个面孔斑块内 PV 归一化池的细胞数。
+const PV_PER_PATCH: usize = 2;
+
+/// PV 池接收兴奋输出的权重。
+const PV_POOL_FEEDFORWARD: f32 = 0.9;
+/// PV 池回馈抑制的权重。
+const PV_POOL_FEEDBACK: f32 = 1.1;
+/// SST 接收本通道兴奋的权重。需足以让单个突触事件触发发放，否则抑制永不启动。
+const SST_LATERAL_FEEDFORWARD: f32 = 1.8;
+/// SST 抑制其他通道的权重。
+const SST_LATERAL_FEEDBACK: f32 = 0.9;
+/// PV 细胞之间的互抑权重。
+const PV_MUTUAL: f32 = 0.5;
+/// PV 抑制 SST 的权重：局部活动强时优先做局部归一化。
+const PV_TO_SST: f32 = 0.6;
 
 /// 构建脑网络时的规模配置。
 #[derive(Debug, Clone)]
@@ -26,6 +42,11 @@ pub struct BrainConfig {
     pub hippocampus: usize,
     /// 杏仁核神经元数量。
     pub amygdala: usize,
+    /// 是否生成抑制性中间神经元（PV / SST）。
+    ///
+    /// 该开关用于消融对照：同一网络去掉中间神经元后，增益控制与特征对比
+    /// 应当同时消失。没有对照就只是「加了个部件」，无法判断它是否起作用。
+    pub interneurons: bool,
     /// 确定性随机种子。
     pub seed: u64,
 }
@@ -39,6 +60,7 @@ impl Default for BrainConfig {
             face_patch: 4,
             hippocampus: 4,
             amygdala: 3,
+            interneurons: true,
             seed: 42,
         }
     }
@@ -49,10 +71,14 @@ impl Default for BrainConfig {
 pub struct BrainHandles {
     /// V1 神经元。
     pub v1: Vec<Entity>,
+    /// V1 的抑制性中间神经元。
+    pub v1_interneurons: Vec<Entity>,
     /// V2 神经元。
     pub v2: Vec<Entity>,
-    /// 各面孔斑块的神经元。
+    /// 各面孔斑块的兴奋性神经元。
     pub face_patches: HashMap<FacePatchId, Vec<Entity>>,
+    /// 各面孔斑块的抑制性中间神经元（PV 在前，SST 在后）。
+    pub face_interneurons: HashMap<FacePatchId, Vec<Entity>>,
     /// 脑干起搏神经元。
     pub brainstem: Vec<Entity>,
     /// 小脑神经元。
@@ -93,6 +119,95 @@ fn spawn_neuron(
         entity.insert(SensoryInput);
     }
     entity.id()
+}
+
+/// 生成一个抑制性中间神经元。
+///
+/// 三个参数必须与锥体细胞分开，否则中间神经元只是「递质为 GABA 的锥体细胞」：
+///
+/// - **更短的膜时间常数**：PV 为 8 ms，锥体为 20 ms。快积分使它跟踪输入的包络
+///   而非峰值，抑制才能随兴奋总量连续缩放。
+/// - **更高的阈值**（−52 / −54 mV）：需要多路兴奋汇聚才发放，避免单个突触事件
+///   就触发抑制，把信号在源头抹平。
+/// - **更短的不应期**（2 ms）：不设上限地允许高频发放，抑制才能跟上强输入。
+fn spawn_interneuron(
+    world: &mut World,
+    region: Region,
+    feature: Feature,
+    subtype: InterneuronKind,
+    at: Spatial,
+) -> Entity {
+    let (tau, threshold, refractory) = match subtype {
+        InterneuronKind::Pv => (TAU_PV, -52.0, 0.002),
+        InterneuronKind::Sst => (TAU_SST, -54.0, 0.004),
+    };
+    let entity = spawn_neuron(
+        world,
+        region,
+        Modality::Vision,
+        feature,
+        Kind::Inhibitory,
+        at,
+        false,
+    );
+    let mut cell = world.entity_mut(entity);
+    cell.insert(subtype);
+    // 抑制性突触的可塑性规则与谷氨酸能 STDP 不同（iSTDP 依赖突触后放电率），
+    // 本模型未实现，故置为静态。宁可不动，也不要用错误规则改写抑制强度。
+    cell.insert(Plasticity {
+        rule: PlasticityRule::Static,
+        eligibility: 1.0,
+        last_spike_time: 0.0,
+    });
+    if let Some(mut membrane) = cell.get_mut::<Membrane>() {
+        membrane.tau = tau;
+        membrane.threshold = threshold;
+        membrane.refractory = refractory;
+    }
+    entity
+}
+
+/// 只连接偏好**不同**特征的神经元，用于侧抑制。
+fn connect_lateral(
+    world: &mut World,
+    from: &[Entity],
+    to: &[Entity],
+    weight: f32,
+    transmitter: Transmitter,
+    delay: f32,
+    rng: &mut SimRng,
+) {
+    for &source in from {
+        let Some(preferred) = world
+            .get::<FeatureTuning>(source)
+            .map(|tuning| tuning.preferred)
+        else {
+            continue;
+        };
+        let targets: Vec<Entity> = to
+            .iter()
+            .copied()
+            .filter(|target| {
+                *target != source
+                    && world
+                        .get::<FeatureTuning>(*target)
+                        .is_some_and(|tuning| tuning.preferred != preferred)
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        if let Some(mut synapses) = world.get_mut::<Synapses>(source) {
+            for target in targets {
+                synapses.outgoing.push(Synapse::new(
+                    target,
+                    weight * rng.range(0.9, 1.1),
+                    delay,
+                    transmitter,
+                ));
+            }
+        }
+    }
 }
 
 fn connect(
@@ -247,6 +362,24 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
         handles.v1.push(entity);
     }
 
+    if config.interneurons {
+        // V1 的归一化池：视觉输入一进来就按总体活动压缩，后续层读到的才是被
+        // 归一化过的对比度，而不是原始亮度。
+        for index in 0..PV_PER_PATCH {
+            handles.v1_interneurons.push(spawn_interneuron(
+                world,
+                Region::Cortex(CorticalArea::V1),
+                Feature::GenericObject,
+                InterneuronKind::Pv,
+                Spatial {
+                    x: -0.4,
+                    y: -0.25,
+                    z: 0.1 + index as f32 * 0.06,
+                },
+            ));
+        }
+    }
+
     for index in 0..config.cortical {
         let feature = if index % 2 == 0 {
             Feature::Orientation
@@ -287,6 +420,45 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
             ));
         }
         handles.face_patches.insert(id, neurons);
+    }
+
+    if config.interneurons {
+        for (patch_index, id) in FacePatchId::all().into_iter().enumerate() {
+            let x = 0.1 + patch_index as f32 * 0.15;
+            let mut cells = Vec::new();
+            // PV 是**归一化池**：不区分特征，接收该斑块全部兴奋输出，再抑制全部。
+            // 抑制必须由总活动驱动、并作用于整个群体，才构成分裂式归一化的分母。
+            // 若按通道一一对应，PV 只会压抑自己的输入源，得到的仅是等比增益衰减。
+            for index in 0..PV_PER_PATCH {
+                cells.push(spawn_interneuron(
+                    world,
+                    Region::FacePatch(id),
+                    Feature::GenericObject,
+                    InterneuronKind::Pv,
+                    Spatial {
+                        x,
+                        y: 0.25,
+                        z: 0.2 + index as f32 * 0.06,
+                    },
+                ));
+            }
+            // SST 是**侧抑制**：按特征各一个，接收本通道兴奋，抑制其他通道。
+            // 它把各通道的响应差拉开，与 PV 的「全体等比缩放」是两件事。
+            for (index, feature) in patch_features(id).into_iter().enumerate() {
+                cells.push(spawn_interneuron(
+                    world,
+                    Region::FacePatch(id),
+                    feature,
+                    InterneuronKind::Sst,
+                    Spatial {
+                        x,
+                        y: 0.15,
+                        z: 0.2 + index as f32 * 0.04,
+                    },
+                ));
+            }
+            handles.face_interneurons.insert(id, cells);
+        }
     }
 
     for index in 0..config.brainstem {
@@ -405,15 +577,6 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
                 }
             }
         }
-        connect(
-            world,
-            neurons,
-            neurons,
-            0.4,
-            Transmitter::Gaba,
-            0.001,
-            &mut rng,
-        );
     }
 
     for (from, to) in [
@@ -431,6 +594,109 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
             0.002,
             &mut rng,
         );
+    }
+
+    if config.interneurons {
+        // V1 归一化池。
+        connect(
+            world,
+            &handles.v1,
+            &handles.v1_interneurons,
+            PV_POOL_FEEDFORWARD,
+            Transmitter::Glutamate,
+            0.001,
+            &mut rng,
+        );
+        connect(
+            world,
+            &handles.v1_interneurons,
+            &handles.v1,
+            PV_POOL_FEEDBACK,
+            Transmitter::Gaba,
+            0.001,
+            &mut rng,
+        );
+
+        for id in FacePatchId::all() {
+            let excitatory = handles.face_patches[&id].clone();
+            let cells = handles.face_interneurons[&id].clone();
+            let pv: Vec<Entity> = cells
+                .iter()
+                .copied()
+                .filter(|entity| {
+                    world.get::<InterneuronKind>(*entity) == Some(&InterneuronKind::Pv)
+                })
+                .collect();
+            let sst: Vec<Entity> = cells
+                .iter()
+                .copied()
+                .filter(|entity| {
+                    world.get::<InterneuronKind>(*entity) == Some(&InterneuronKind::Sst)
+                })
+                .collect();
+
+            // 归一化池：全体兴奋 → PV → 全体兴奋。
+            // 分母必须是总体活动，作用范围也必须是整个群体；按通道一一对应只会
+            // 得到等比衰减，不是归一化。
+            connect(
+                world,
+                &excitatory,
+                &pv,
+                PV_POOL_FEEDFORWARD,
+                Transmitter::Glutamate,
+                0.001,
+                &mut rng,
+            );
+            connect(
+                world,
+                &pv,
+                &excitatory,
+                PV_POOL_FEEDBACK,
+                Transmitter::Gaba,
+                0.001,
+                &mut rng,
+            );
+            // 侧抑制：本通道兴奋 → SST(本通道) → 其他通道。
+            // 与归一化池是两种不同的运算：这里拉开通道之间的差，而不是等比缩放。
+            connect_tuned(
+                world,
+                &excitatory,
+                &sst,
+                SST_LATERAL_FEEDFORWARD,
+                Transmitter::Glutamate,
+                0.001,
+                &mut rng,
+            );
+            connect_lateral(
+                world,
+                &sst,
+                &excitatory,
+                SST_LATERAL_FEEDBACK,
+                Transmitter::Gaba,
+                0.001,
+                &mut rng,
+            );
+            // PV 之间互抑，避免归一化池自身饱和而失去对总活动的追踪。
+            connect(
+                world,
+                &pv,
+                &pv,
+                PV_MUTUAL,
+                Transmitter::Gaba,
+                0.001,
+                &mut rng,
+            );
+            // PV 抑制 SST：局部活动强时优先做局部归一化。
+            connect(
+                world,
+                &pv,
+                &sst,
+                PV_TO_SST,
+                Transmitter::Gaba,
+                0.001,
+                &mut rng,
+            );
+        }
     }
 
     handles

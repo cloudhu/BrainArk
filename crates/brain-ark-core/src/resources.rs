@@ -38,14 +38,43 @@ impl Default for Neurochemicals {
 }
 
 /// 一条已排队的脉冲。
+///
+/// `charge` 保留符号：兴奋性为正，抑制性为负（由递质方向系数决定）。但抑制性
+/// 输入的**作用方式**不是把 `charge` 直接加到膜电位上——那样强抑制会把电位推到
+/// 很深的负值，神经元进入长时间死区，网络只是从两态变成三态，并没有获得归一化。
+/// 因此递送时按 `inhibitory` 标记改走电导公式，见 `systems::deliver_spikes`。
 #[derive(Debug, Clone)]
 pub struct PendingSpike {
     /// 突触后神经元。
     pub target: Entity,
-    /// 到达时注入的电荷。
+    /// 到达时注入的电荷（兴奋性，mV）或电导强度（抑制性，mV）。
     pub charge: f32,
+    /// 是否为抑制性（GABA 能）输入。
+    pub inhibitory: bool,
     /// 到达时间（s）。
     pub arrive_at: f32,
+}
+
+impl PendingSpike {
+    /// 以电荷符号推断兴奋/抑制，构造一条待投递脉冲。
+    pub fn new(target: Entity, charge: f32, arrive_at: f32) -> Self {
+        Self {
+            target,
+            charge,
+            inhibitory: charge < 0.0,
+            arrive_at,
+        }
+    }
+
+    /// 构造一条明确指定方向的脉冲。
+    pub const fn with_kind(target: Entity, charge: f32, inhibitory: bool, arrive_at: f32) -> Self {
+        Self {
+            target,
+            charge,
+            inhibitory,
+            arrive_at,
+        }
+    }
 }
 
 /// 按传导延迟排队的脉冲缓冲。
@@ -101,6 +130,12 @@ pub struct SimConfig {
     pub drive_gain: f32,
     /// 刺激驱动的持续时间（s）。
     pub drive_duration: f32,
+    /// GABA 反转电位（mV）。抑制性输入把膜电位拉向此值，而非无界相减。
+    pub e_rev_inhibitory: f32,
+    /// 抑制性电荷到电导的换算系数：`g = |charge| * gaba_gain`。
+    pub gaba_gain: f32,
+    /// 单次抑制允许的最大电导比例（0..1），防止数值爆炸。
+    pub gaba_gain_max: f32,
     /// 权重下界。
     pub weight_min: f32,
     /// 权重上界。
@@ -131,6 +166,9 @@ impl Default for SimConfig {
             pacemaker_charge: 18.0,
             drive_gain: 3.6,
             drive_duration: 0.02,
+            e_rev_inhibitory: -78.0,
+            gaba_gain: 0.08,
+            gaba_gain_max: 0.85,
             weight_min: -2.0,
             weight_max: 2.0,
             stdp_a_plus: 0.02,
@@ -145,9 +183,22 @@ impl Default for SimConfig {
 }
 
 impl SimConfig {
-    /// 每 tick 的泄漏比例。
+    /// 给定膜时间常数下每 tick 的泄漏比例。
+    pub fn leak_ratio_for(&self, tau: f32) -> f32 {
+        if tau <= f32::EPSILON {
+            return 1.0;
+        }
+        (self.dt / tau).clamp(0.0, 1.0)
+    }
+
+    /// 锥体细胞默认时间常数下的泄漏比例。
     pub fn leak_ratio(&self) -> f32 {
-        (self.dt / self.tau_membrane).clamp(0.0, 1.0)
+        self.leak_ratio_for(self.tau_membrane)
+    }
+
+    /// 把抑制性突触的电荷换算成电导比例，并限幅。
+    pub fn inhibitory_conductance(&self, charge: f32) -> f32 {
+        (charge.abs() * self.gaba_gain).clamp(0.0, self.gaba_gain_max)
     }
 }
 
