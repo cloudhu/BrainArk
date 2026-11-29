@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/brain-ark-core", "crates/brain-ark-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+# 脑内坐标/计数均为小规模有限值，usize -> f32 的精度损失不影响仿真语义。
+cast_precision_loss = "allow"
+# Bevy 系统签名必须按值接收 Res/Query，无法改为借用。
+needless_pass_by_value = "allow"
+# Bevy Query 的泛型元组行数天然较长。
+type_complexity = "allow"
+too_many_lines = "allow"
+must_use_candidate = "allow"
+module_name_repetitions = "allow"

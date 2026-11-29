@@ -1,0 +1,300 @@
+# 脑舟 Brain Ark —— 基于 Bevy ECS 的人脑仿真模拟游戏设计
+
+## 0. 定位
+
+一个可玩的「虚拟脑实验室」。玩家不操控角色，而是施加刺激、观察脉冲、修改连接，用实验反过来推断脑的工作原理。
+
+双目标：
+- **游戏目标**：从脑干反射 → 小脑预测 → 皮层感知 → 面孔识别 → 意识整合，逐层解锁脑功能。
+- **科研目标**：可记录的实验沙盒。虚拟损伤、光遗传式激活、假设—验证闭环，让仿真本身产生关于脑工作方式的洞见。
+
+---
+
+## 1. ECS 概念映射
+
+| 神经科学概念 | Bevy 对应 | 说明 |
+|---|---|---|
+| 神经元 | `Entity` | 一个实体 = 一个神经元 |
+| 膜电位 / 权重 / 递质 / 细胞类型 | `Component` | 挂在神经元实体上 |
+| 脑区 / 神经网络 | `Query` 过滤器 + `Resource` | 用 `Region` 组件筛选群体 |
+| 神经脉冲传播 / 可塑性 | `System` | `FixedUpdate` 中按阶段调度 |
+| 全局递质浓度 / 仿真时钟 / 脉冲队列 | `Resource` | 脑内环境 |
+| 外部刺激 / 脉冲事件 | `Event` 或缓冲 `Resource` | 解耦读写，避免查询冲突 |
+
+设计原则：**突触不独立成实体**，而是作为突触前神经元的 `Synapses` 组件数据。这样严格保持「Entity = 神经元」。若规模扩展到千万级，再改为独立突触实体 + 稀疏索引。
+
+---
+
+## 2. 组件设计（Component）
+
+### 2.1 神经元本体
+
+```rust
+#[derive(Component)]
+pub struct Neuron;                       // 标记：本实体是神经元
+
+#[derive(Component)]
+pub struct Membrane {
+    pub potential: f32,                  // 当前膜电位 (mV)
+    pub resting:   f32,                  // 静息电位，默认 -70
+    pub threshold: f32,                  // 发放阈值，默认 -55
+    pub refractory_left: f32,            // 剩余不应期 (s)
+}
+
+#[derive(Component)]
+pub enum Kind { Excitatory, Inhibitory, Modulatory }  // 谷氨酸 / GABA / 多巴胺等
+
+#[derive(Component)]
+pub enum Region {
+    Brainstem,                           // 脑干：觉醒、呼吸、心跳、反射
+    Cerebellum,                          // 小脑：时序、预测、运动误差修正
+    Thalamus,                            // 丘脑：中继与门控
+    Cortex(CorticalArea),                // 大脑皮层
+    Hippocampus,                         // 海马：记忆巩固
+    Amygdala,                            // 杏仁核：情绪效价
+    FacePatch(FacePatchId),              // 面孔斑块（颞叶/梭状回）
+}
+
+#[derive(Component)]
+pub enum Modality {
+    Vision, Audition, Olfaction, Gustation, Touch,
+    Proprioception, Consciousness,
+}
+
+#[derive(Component)]
+pub struct Synapses {
+    pub outgoing: Vec<Synapse>,
+}
+pub struct Synapse {
+    pub target: Entity,
+    pub weight: f32,                     // 可为正/负
+    pub delay:  f32,                     // 轴突传导延迟 (s)
+    pub transmitter: Transmitter,
+}
+```
+
+### 2.2 可塑性与状态
+
+```rust
+#[derive(Component)]
+pub struct Plasticity {
+    pub rule: PlasticityRule,            // Hebb / STDP / 稳态缩放
+    pub eligibility: f32,                // 资格迹，用于奖励调制
+    pub last_spike_time: f32,
+}
+
+#[derive(Component)]
+pub struct Activity {
+    pub recent_spikes: ArrayVec<f32, 16>, // 最近脉冲时间，供 STDP 与可视化
+    pub trace: f32,                       // 低通滤波后的激活强度 (BOLD 代理)
+}
+
+#[derive(Component)]
+pub struct Spatial { pub pos: Vec3 }      // 脑内三维坐标，用于渲染与层间距离
+
+#[derive(Component)]
+pub struct Glial { pub clearance: f32 }   // 胶质细胞：递质清除率
+```
+
+### 2.3 全局资源（Resource）
+
+```rust
+#[derive(Resource)]
+pub struct BrainClock { pub tick: f32, pub dt: f32 }
+
+#[derive(Resource)]
+pub struct Neurochemicals {
+    pub dopamine: f32, pub serotonin: f32,
+    pub gaba: f32, pub glutamate: f32,
+}
+
+#[derive(Resource, Default)]
+pub struct SpikeQueue { pub pending: Vec<PendingSpike> }
+pub struct PendingSpike { pub target: Entity, pub charge: f32, pub arrive_at: f32 }
+```
+
+---
+
+## 3. 系统与调度（System）
+
+`FixedUpdate` 固定步长（如 1 ms 生物时间），保证可复现与数值稳定。
+
+| 顺序 | System | 职责 |
+|---|---|---|
+| 1 | `sense_stimuli` | 把视觉/听觉等外部刺激转成特定脑区的脉冲序列 |
+| 2 | `integrate_and_fire` | 膜电位衰减；达阈值则发放，清空电位，进入不应期；写入 `SpikeQueue` |
+| 3 | `deliver_spikes` | 按 `arrive_at` 投递脉冲到目标膜电位，施加递质效应 |
+| 4 | `apply_plasticity` | STDP / Hebb 更新权重；多巴胺门控资格迹 |
+| 5 | `region_dynamics` | 分脑区特化逻辑（见第 4 节） |
+| 6 | `homeostasis` | 稳态缩放、胶质清除、能量 budgets |
+| 7 | `update_traces` | 更新 `Activity::trace`，供成像系统读取 |
+
+`Update` 阶段（渲染帧）：`imaging_system`（fMRI/BOLD 代理热图）、`render_neurons`（instanced mesh）、`ui_system`（实验面板）。
+
+用 `.chain()` 或 `.after()` 显式声明顺序，避免查询冲突。
+
+---
+
+## 4. 脑区建模
+
+### 4.1 脑干（Brainstem）
+- 起搏器神经元集群产生节律（呼吸、心跳基线）。
+- 上行网状激活系统：全局唤醒度 → 调制 `Neurochemicals` 与皮层神经元阈值。
+- 反射弧：感觉输入 → 少量中间神经元 → 运动输出，最短通路。
+- 受损表现：唤醒丧失、反射消失。
+
+### 4.2 小脑（Cerebellum）
+- 平行纤维 / 攀缘纤维类比：苔状纤维携带「意图副本」，攀缘纤维携带「误差信号」。
+- 时序预测：对脉冲到达时间做超前估计，输出修正量到运动皮层。
+- 运动学习：误差驱动权重长时压抑（LTD）。
+- 受损表现：意向性震颤、过冲、时序失准。
+
+### 4.3 大脑皮层（Cortex）
+- 六层结构用 `CorticalLayer { L1..L6 }` 组件标记；L2/3 → L5 前馈，L5 → L2/3 反馈。
+- 层级特征检测：V1 边缘/朝向 → V2/V4 形状/颜色 → IT 物体。
+- 预测编码：上层发送预测，下层返回残差。
+
+### 4.4 边缘系统
+- 海马：STDP 快速形成情景记忆，睡眠期重放（离线 replay）巩固到皮层。
+- 杏仁核：给感觉输入打情绪效价，经多巴胺影响可塑性速率。
+
+### 4.5 意识（Consciousness）
+- 全局工作空间模型的 ECS 实现：`Consciousness` 组件标记「广播节点」。
+- 只有当某神经集群的 `Activity::trace` 超过阈值并持续足够时间，才可进入全局广播，被全脑读取。
+- 可切换整合信息理论（IIT）指标作为对照实验：计算分区间的互信息 Φ 代理值。
+
+---
+
+## 5. 核心案例：面孔斑块（Face Patches）
+
+神经学依据：Tsao 等人在猕猴颞下皮层发现数个蓝莓大小、选择性响应面孔的块状区域（ ML / MF / AL / AM 等）。人类同源区为梭状回面孔区（FFA）与枕叶面孔区（OFA）。该网络呈层级化：后部编码局部特征，前部编码整体身份，并获得对位置、大小、视角的恒常性。
+
+### 5.1 ECS 实现
+
+```rust
+#[derive(Component, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FacePatchId { PL, ML, MF, AL, AM }
+
+// 每个斑块 = 一群带 FacePatch(id) 的神经元实体
+// 层级连接由 Synapses 显式给出：
+//   PL → ML → MF → AL → AM
+```
+
+每个斑块内部contains：
+- **特征调谐神经元**：对特定面孔维度（眼距、鼻形、轮廓）有高斯调谐曲线。
+- **抑制性中间神经元**：侧向抑制，制造稀疏编码。
+- **恒常性训练**：同一身份以不同位置/尺度/视角呈现，STDP 使前部斑块逐步抹去非身份变量。
+
+### 5.2 可观察的关键现象
+
+| 现象 | 仿真对应 | 玩家操作 |
+|---|---|---|
+| 面孔选择性 | 面孔刺激下 FFA 集群 trace 显著高于物体刺激 | 交替呈现面孔/物体，看热图差异 |
+| 整体加工 | 打乱五官顺序后 AM 响应骤降 | 「撒切尔效应」实验关卡 |
+| 恒常性 | 同一面孔换视角仍激活 AM | 逐步变换视角训练 |
+| 面孔失认 | 损伤 MF/FFA → 能描述五官却无法识别身份 | 虚拟损伤 + 识别任务 |
+
+### 5.3 虚拟损伤系统
+
+```rust
+fn lesion_region(
+    mut commands: Commands,
+    q: Query<Entity, With<Region>>,
+    target: Res<LesionTarget>,
+) {
+    for e in &q {
+        if region_matches(e, &target) {
+            commands.entity(e).insert(Destroyed);
+        }
+    }
+}
+```
+
+`Destroyed` 神经元停止发放且不参与突触传递。玩家对比损伤前后的识别正确率，反推该区域的因果作用——这正是脑科学中损伤研究的逻辑。
+
+---
+
+## 6. 科研与观察接口
+
+- **脉冲栅格图（raster plot）**：按脑区分组显示发放时间。
+- **权重热图**：可视化连接矩阵的演化。
+- **BOLD 代理成像**：`Activity::trace` 低通滤波 → 类 fMRI 热图，叠加到 3D 脑模型。
+- **实验记录器**：导出 spike times、weight matrix、刺激条件为 CSV，供离线分析。
+- **假设—验证闭环**：玩家写下假设（如「MF 受损不影响亮度判断」），系统自动生成对照实验并检验。
+
+---
+
+## 7. 性能要点
+
+- `FixedUpdate` 与渲染解耦，仿真步长可调。
+- 连接稀疏化：每神经元平均出度控制在 50–200。
+- 按 `Region` 分区批处理查询，减少跨区迭代。
+- 渲染用 instanced mesh + 连接线 batching，而非逐实体 draw call。
+- 固定随机种子 `SimSeed`，保证实验可复现。
+
+---
+
+## 8. 开发路线图
+
+| 阶段 | 内容 | 验证标准 |
+|---|---|---|
+| P0 | 单神经元 + 膜电位 + 脉冲发放 | 阈值行为正确 |
+| P1 | 小网络 + STDP + 脉冲队列 | 赫布学习可观察 |
+| P2 | 脑干节律 + 小脑预测 | 出现节律与误差修正 |
+| P3 | 皮层层级 + 面孔斑块 | 面孔选择性涌现 |
+| P4 | 边缘系统 + 意识全局工作空间 | 广播阈值行为 |
+| P5 | 成像/损伤/实验 UI + 游戏化关卡 | 可玩闭环 |
+
+---
+
+## 9. 代码骨架（主入口）
+
+```rust
+use bevy::prelude::*;
+
+fn main() {
+    App::new()
+        .insert_resource(BrainClock { tick: 0.0, dt: 0.001 })
+        .insert_resource(Neurochemicals::default())
+        .init_resource::<SpikeQueue>()
+        .add_plugins(DefaultPlugins)
+        .add_systems(FixedUpdate, (
+            sense_stimuli,
+            integrate_and_fire,
+            deliver_spikes,
+            apply_plasticity,
+            region_dynamics,
+            homeostasis,
+            update_traces,
+        ).chain())
+        .add_systems(Update, (imaging_system, render_neurons, ui_system))
+        .add_systems(Startup, build_brain)
+        .run();
+}
+
+fn build_brain(mut commands: Commands) {
+    // 生成脑干、小脑、皮层、面孔斑块的神经元群体
+    // 并按 Region 层级建立 Synapses
+}
+```
+
+---
+
+## 10. 设计哲学
+
+仿真不是把脑「画」出来，而是把脑的**因果机制**跑起来。当玩家损伤 MF 斑块，看到识别率崩塌而亮度判断完好时，他不是在玩一个预设动画，而是在重复一次真实的科学推断。游戏的价值，正在于让这种推断变得可触摸。
+
+---
+
+## 11. 实现状态（2026-11-29）
+
+已落地为可编译、可测试的 Cargo workspace（`crates/brain-ark-core` + `crates/brain-ark-cli`），基于 `bevy_ecs`/`bevy_app` 0.20.1：
+
+- 组件与资源按第 2、3 节实现；`BrainPlugin` 注册 `BrainSchedule` 八阶段链。
+- 调度顺序经实验修正为：时钟 → 刺激 → 脑干起搏 → 脉冲投递 → 积分发放 → 可塑性 → 稳态 → BOLD 迹。投递必须先于积分，否则 EPSP 会被泄漏吞掉。
+- BOLD 迹为带 `dt/tau` 因子的一阶指数滤波；漏乘 `dt` 会导致数值发散为 NaN。
+- 面孔层级仅 PL 接受直接感觉驱动，MF/AL/AM 依赖前级前馈——否则损伤 MF 不会切断 AM 响应。
+- 7 项集成测试覆盖：阈值发放、不应期、STDP、面孔选择性、层级潜伏期、MF 损伤效应、脑干节律。
+- CLI 支持 `--ticks/--stimulus/--lesion/--seed/--out`，输出脉冲栅格 CSV。
+
+未实现：GPU 渲染层、成像 UI、完整意识/IIT 指标与撒切尔效应关卡。这些属于 P4/P5，可在headless 核心之上用完整 `bevy` crate 叠加。

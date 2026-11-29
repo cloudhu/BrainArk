@@ -1,0 +1,16 @@
+[package]
+name = "brain-ark-cli"
+description = "Headless experiment runner for the Brain Ark simulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+brain-ark-core = { path = "../brain-ark-core" }
+bevy_ecs.workspace = true
+bevy_app.workspace = true
+
+[lints]
+workspace = true
