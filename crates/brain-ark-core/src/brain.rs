@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use bevy_ecs::{entity::Entity, world::World};
 
 use crate::components::{
-    Activity, CorticalArea, CorticalLayer, FacePatchId, Feature, FeatureTuning, Glial, Kind,
+    Activity, CorticalArea, CorticalLayer, Drive, FacePatchId, Feature, FeatureTuning, Glial, Kind,
     Membrane, Modality, Neuron, Pacemaker, Plasticity, PlasticityRule, Region, SensoryInput,
     Spatial, Synapse, Synapses, Transmitter,
 };
@@ -36,7 +36,7 @@ impl Default for BrainConfig {
             brainstem: 4,
             cerebellum: 6,
             cortical: 3,
-            face_patch: 3,
+            face_patch: 4,
             hippocampus: 4,
             amygdala: 3,
             seed: 42,
@@ -86,6 +86,7 @@ fn spawn_neuron(
             last_spike_time: 0.0,
         },
         Glial { clearance: 0.001 },
+        Drive::default(),
         at,
     ));
     if sensory {
@@ -111,23 +112,75 @@ fn connect(
             if source == target {
                 continue;
             }
-            synapses.outgoing.push(Synapse {
+            synapses.outgoing.push(Synapse::new(
                 target,
-                weight: weight * rng.range(0.9, 1.1),
+                weight * rng.range(0.9, 1.1),
                 delay,
                 transmitter,
-            });
+            ));
         }
     }
 }
 
-fn patch_features(id: FacePatchId) -> [Feature; 3] {
-    match id {
-        FacePatchId::Pl => [Feature::EyePair, Feature::Nose, Feature::Contour],
-        FacePatchId::Ml => [Feature::EyePair, Feature::Contour, Feature::Orientation],
-        FacePatchId::Mf | FacePatchId::Al | FacePatchId::Am => {
-            [Feature::EyePair, Feature::Nose, Feature::Mouth]
+/// 仅连接偏好同一特征的神经元。
+///
+/// 全连接会把各特征通路的响应平均成一个标量，身份信息随之消失；
+/// 按调谐配对后，每条特征通路独立传递，下游才读得出「哪种特征更强」。
+fn connect_tuned(
+    world: &mut World,
+    from: &[Entity],
+    to: &[Entity],
+    weight: f32,
+    transmitter: Transmitter,
+    delay: f32,
+    rng: &mut SimRng,
+) {
+    for &source in from {
+        let Some(preferred) = world
+            .get::<FeatureTuning>(source)
+            .map(|tuning| tuning.preferred)
+        else {
+            continue;
+        };
+        let targets: Vec<Entity> = to
+            .iter()
+            .copied()
+            .filter(|target| {
+                world
+                    .get::<FeatureTuning>(*target)
+                    .is_some_and(|tuning| tuning.preferred == preferred)
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
         }
+        if let Some(mut synapses) = world.get_mut::<Synapses>(source) {
+            for target in targets {
+                synapses.outgoing.push(Synapse::new(
+                    target,
+                    weight * rng.range(0.9, 1.1),
+                    delay,
+                    transmitter,
+                ));
+            }
+        }
+    }
+}
+
+fn patch_features(id: FacePatchId) -> [Feature; 4] {
+    match id {
+        FacePatchId::Ml => [
+            Feature::EyePair,
+            Feature::Contour,
+            Feature::Mouth,
+            Feature::Nose,
+        ],
+        FacePatchId::Pl | FacePatchId::Mf | FacePatchId::Al | FacePatchId::Am => [
+            Feature::EyePair,
+            Feature::Nose,
+            Feature::Mouth,
+            Feature::Contour,
+        ],
     }
 }
 
@@ -369,11 +422,11 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
         (FacePatchId::Mf, FacePatchId::Al),
         (FacePatchId::Al, FacePatchId::Am),
     ] {
-        connect(
+        connect_tuned(
             world,
             &handles.face_patches[&from],
             &handles.face_patches[&to],
-            0.7,
+            1.8,
             Transmitter::Glutamate,
             0.002,
             &mut rng,

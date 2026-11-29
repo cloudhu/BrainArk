@@ -14,9 +14,9 @@ use bevy_ecs::schedule::{IntoScheduleConfigs, Schedule, ScheduleLabel};
 
 pub use brain::{BrainConfig, BrainHandles, build_brain};
 pub use components::{
-    Activity, CorticalArea, Destroyed, FacePatchId, Feature, FeatureTuning, Glial, Kind, Membrane,
-    Modality, Neuron, Pacemaker, Plasticity, PlasticityRule, Region, SensoryInput, Spatial,
-    Synapse, Synapses, Transmitter,
+    Activity, CorticalArea, Destroyed, Drive, FacePatchId, Feature, FeatureTuning, Glial, Kind,
+    Membrane, Modality, Neuron, Pacemaker, Plasticity, PlasticityRule, Region, SensoryInput,
+    Spatial, Synapse, Synapses, Transmitter,
 };
 pub use resources::{
     BrainClock, Metrics, Neurochemicals, PendingSpike, SimConfig, SimRng, SpikeQueue, Stimulus,

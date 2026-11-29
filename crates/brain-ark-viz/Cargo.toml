@@ -1,0 +1,19 @@
+[package]
+name = "brain-ark-viz"
+description = "Bevy + egui visual dashboard for the Brain Ark face-recognition simulation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+brain-ark-core = { path = "../brain-ark-core" }
+bevy.workspace = true
+bevy_egui.workspace = true
+egui.workspace = true
+image.workspace = true
+rfd.workspace = true
+
+[lints]
+workspace = true

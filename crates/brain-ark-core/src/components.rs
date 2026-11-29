@@ -194,6 +194,24 @@ pub struct Synapse {
     pub delay: f32,
     /// 递质类型。
     pub transmitter: Transmitter,
+    /// 本突触已结算过的最晚突触前脉冲时间，用于保证一个脉冲对只学习一次。
+    pub settled_pre: Option<f32>,
+    /// 本突触已结算过的最晚突触后脉冲时间。
+    pub settled_post: Option<f32>,
+}
+
+impl Synapse {
+    /// 以初始权重创建一条尚未结算任何脉冲对的突触。
+    pub fn new(target: Entity, weight: f32, delay: f32, transmitter: Transmitter) -> Self {
+        Self {
+            target,
+            weight,
+            delay,
+            transmitter,
+            settled_pre: None,
+            settled_post: None,
+        }
+    }
 }
 
 /// 递质类型。
@@ -277,6 +295,36 @@ impl Activity {
     pub fn last_spike(&self) -> Option<f32> {
         self.recent_spikes.last().copied()
     }
+
+    /// 返回不晚于 `time` 的最晚发放时间。
+    pub fn latest_at_or_before(&self, time: f32) -> Option<f32> {
+        self.recent_spikes
+            .iter()
+            .rev()
+            .copied()
+            .find(|spike| *spike <= time)
+    }
+
+    /// 返回严格早于 `time` 的最晚发放时间。
+    pub fn latest_before(&self, time: f32) -> Option<f32> {
+        self.recent_spikes
+            .iter()
+            .rev()
+            .copied()
+            .find(|spike| *spike < time)
+    }
+
+    /// 计算 `time` 时刻的指数迹：`Σ exp(-(time - t_i) / tau)`。
+    ///
+    /// 只累计不晚于 `time` 的脉冲，且最多回溯 `history_window` 个时间常数。
+    pub fn trace_at(&self, time: f32, tau: f32, history_window: f32) -> f32 {
+        let horizon = tau * history_window;
+        self.recent_spikes
+            .iter()
+            .filter(|spike| **spike <= time && time - **spike <= horizon)
+            .map(|spike| (-(time - spike) / tau).exp())
+            .sum()
+    }
 }
 
 /// 脑内空间坐标。
@@ -302,6 +350,29 @@ pub struct Glial {
 pub struct Pacemaker {
     /// 发放周期（s）。
     pub period: f32,
+}
+
+/// 感觉神经元的持续去极化驱动。
+///
+/// 刺激强度通过感受器电流体现，而非单次大电荷投递；这样强度可以连续地
+/// 调制发放率，而不是退化为「是否跨过阈值」的二值判决。
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct Drive {
+    /// 每个仿真步注入的电流（mV/tick）。
+    pub current: f32,
+    /// 驱动截止时间（s）。
+    pub until: f32,
+}
+
+impl Drive {
+    /// 在 `time` 时刻返回有效电流；已过期则为 0。
+    pub fn active_current(&self, time: f32) -> f32 {
+        if time <= self.until {
+            self.current
+        } else {
+            0.0
+        }
+    }
 }
 
 /// 皮层层次。

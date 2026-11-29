@@ -3,7 +3,7 @@
 use bevy_ecs::{entity::Entity, prelude::*, world::World};
 
 use crate::components::{
-    Activity, Destroyed, FeatureTuning, Glial, Membrane, Modality, Pacemaker, Plasticity,
+    Activity, Destroyed, Drive, FeatureTuning, Glial, Membrane, Modality, Pacemaker, Plasticity,
     PlasticityRule, Region, SensoryInput, Synapses,
 };
 use crate::resources::{
@@ -16,23 +16,25 @@ pub fn tick_clock(mut clock: ResMut<BrainClock>, cfg: Res<SimConfig>) {
     clock.time = clock.tick as f32 * cfg.dt;
 }
 
-/// 把外部刺激转成感觉神经元的脉冲。
+/// 把外部刺激转成感觉神经元上的持续去极化电流。
+///
+/// 强度调制的是感受器电流而非单次电荷，因此下游发放率随强度连续变化，
+/// 不会退化成「是否跨过阈值」的二值判决。
 pub fn sense_stimuli(
     mut stimuli: ResMut<StimulusQueue>,
-    mut spikes: ResMut<SpikeQueue>,
+    mut neurons: Query<
+        (&Modality, &FeatureTuning, &mut Drive),
+        (With<SensoryInput>, Without<Destroyed>),
+    >,
     clock: Res<BrainClock>,
     cfg: Res<SimConfig>,
-    neurons: Query<(Entity, &Modality, &FeatureTuning), (With<SensoryInput>, Without<Destroyed>)>,
 ) {
     let batch = std::mem::take(&mut stimuli.pending);
     for stimulus in batch {
-        for (entity, modality, tuning) in neurons.iter() {
+        for (modality, tuning, mut drive) in neurons.iter_mut() {
             if *modality == stimulus.modality && stimulus.features.contains(&tuning.preferred) {
-                spikes.pending.push(PendingSpike {
-                    target: entity,
-                    charge: stimulus.intensity * tuning.gain * cfg.spike_charge,
-                    arrive_at: clock.time,
-                });
+                drive.current = stimulus.intensity * tuning.gain * cfg.drive_gain;
+                drive.until = clock.time + cfg.drive_duration;
             }
         }
     }
@@ -46,6 +48,7 @@ pub fn integrate_and_fire(
             &mut Activity,
             Option<Mut<Plasticity>>,
             Option<&Synapses>,
+            Option<&mut Drive>,
         ),
         Without<Destroyed>,
     >,
@@ -56,10 +59,27 @@ pub fn integrate_and_fire(
     mut metrics: ResMut<Metrics>,
 ) {
     let modulation = 1.0 + neuro.dopamine;
-    for (mut membrane, mut activity, plasticity, synapses) in neurons.iter_mut() {
-        if membrane.potential < membrane.threshold || membrane.refractory_left > 0.0 {
-            membrane.potential += (membrane.resting - membrane.potential) * cfg.leak;
-            membrane.refractory_left = (membrane.refractory_left - cfg.dt).max(0.0);
+    let leak = cfg.leak_ratio();
+    for (mut membrane, mut activity, plasticity, synapses, drive) in neurons.iter_mut() {
+        membrane.refractory_left = (membrane.refractory_left - cfg.dt).max(0.0);
+        if membrane.refractory_left > 0.0 {
+            membrane.potential = membrane.resting;
+            continue;
+        }
+
+        let current = match drive {
+            Some(mut drive) => {
+                if clock.time > drive.until {
+                    drive.current = 0.0;
+                }
+                drive.active_current(clock.time)
+            }
+            None => 0.0,
+        };
+        membrane.potential += current;
+        membrane.potential += (membrane.resting - membrane.potential) * leak;
+
+        if membrane.potential < membrane.threshold {
             continue;
         }
 
@@ -108,44 +128,71 @@ pub fn deliver_spikes(
 }
 
 /// STDP / 赫布权重更新。
+///
+/// 每个突触记录已结算过的突触前/后脉冲时间，同一脉冲对只学习一次。
+/// 权重使用乘性软边界（`1 - w/w_max`），因此不会在若干 tick 内被推到硬边界并
+/// 让整张网络退化成等权矩阵。
 pub fn apply_plasticity(
-    mut senders: Query<(&mut Synapses, &Activity, Option<Mut<Plasticity>>)>,
+    mut senders: Query<(&mut Synapses, &Activity, Option<&Plasticity>)>,
     receivers: Query<&Activity>,
     cfg: Res<SimConfig>,
 ) {
+    let span = cfg.stdp_tau * cfg.stdp_history;
+
     for (mut synapses, pre, plasticity) in senders.iter_mut() {
-        let Some(mut state) = plasticity else {
+        let Some(state) = plasticity else {
             continue;
         };
         if state.rule == PlasticityRule::Static {
             continue;
         }
-        let Some(last_pre) = pre.last_spike() else {
-            continue;
-        };
-        let eligibility = state.eligibility.max(0.1);
-        state.eligibility *= 0.999;
+        let gain = state.eligibility.max(0.0);
+        let is_hebb = state.rule == PlasticityRule::Hebb;
+        let pre_last = pre.last_spike();
 
         for synapse in &mut synapses.outgoing {
             let Ok(post) = receivers.get(synapse.target) else {
                 continue;
             };
-            let Some(last_post) = post.last_spike() else {
-                continue;
-            };
-            let delta = last_post - last_pre;
-            if delta.abs() > cfg.stdp_tau {
+            let post_last = post.last_spike();
+
+            // LTP：每个突触后脉冲结算一次，突触前取不晚于它的最近脉冲。
+            if post_last != synapse.settled_post {
+                synapse.settled_post = post_last;
+                if let Some(t_post) = post_last
+                    && let Some(t_pre) = pre.latest_at_or_before(t_post)
+                {
+                    let delta = t_post - t_pre;
+                    if delta <= span {
+                        let trace = (-delta / cfg.stdp_tau).exp();
+                        let headroom = (1.0 - synapse.weight / cfg.weight_max).max(0.0);
+                        let dw = cfg.stdp_a_plus * trace * headroom * gain;
+                        synapse.weight =
+                            (synapse.weight + dw).clamp(cfg.weight_min, cfg.weight_max);
+                    }
+                }
+            }
+
+            // LTD：每个突触前脉冲结算一次，突触后取严格早于它的最近脉冲。
+            // 与 LTP 使用不同的触发脉冲，同一时刻共同发放不会被重复计账。
+            if is_hebb || pre_last == synapse.settled_pre {
                 continue;
             }
-            let dw = if state.rule == PlasticityRule::Hebb {
-                cfg.stdp_a_plus * (-delta.abs() / cfg.stdp_tau).exp()
-            } else if delta >= 0.0 {
-                cfg.stdp_a_plus * (-delta / cfg.stdp_tau).exp()
-            } else {
-                -cfg.stdp_a_minus * (delta / cfg.stdp_tau).exp()
+            synapse.settled_pre = pre_last;
+            let Some(t_pre) = pre_last else {
+                continue;
             };
-            synapse.weight =
-                (synapse.weight + dw * eligibility).clamp(cfg.weight_min, cfg.weight_max);
+            let Some(t_post) = post.latest_before(t_pre) else {
+                continue;
+            };
+            let delta = t_pre - t_post;
+            if delta > span {
+                continue;
+            }
+            let trace = (-delta / cfg.stdp_tau).exp();
+            let headroom = (1.0 - synapse.weight / cfg.weight_min).max(0.0);
+            let dw = cfg.stdp_a_minus * trace * headroom * gain;
+            synapse.weight = (synapse.weight - dw).clamp(cfg.weight_min, cfg.weight_max);
         }
     }
 }
@@ -162,7 +209,7 @@ pub fn region_dynamics(
         if clock.tick.is_multiple_of(period_ticks) {
             spikes.pending.push(PendingSpike {
                 target: entity,
-                charge: cfg.spike_charge,
+                charge: cfg.pacemaker_charge,
                 arrive_at: clock.time,
             });
         }

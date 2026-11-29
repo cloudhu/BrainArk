@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/brain-ark-core", "crates/brain-ark-cli"]
+members = ["crates/brain-ark-core", "crates/brain-ark-cli", "crates/brain-ark-viz"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,11 @@ publish = false
 [workspace.dependencies]
 bevy_app = { version = "0.20.1", default-features = false, features = ["std"] }
 bevy_ecs = { version = "0.20.1", default-features = false, features = ["std"] }
+bevy = "0.20.1"
+bevy_egui = "0.43.1"
+egui = "0.36"
+image = "0.25.10"
+rfd = "0.18.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

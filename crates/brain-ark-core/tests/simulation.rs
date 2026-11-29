@@ -2,9 +2,9 @@
 
 use bevy_app::App;
 use brain_ark_core::{
-    Activity, BrainClock, BrainConfig, BrainHandles, BrainPlugin, BrainSchedule, FacePatchId,
-    Feature, Membrane, Modality, Neuron, PendingSpike, Plasticity, PlasticityRule, Region,
-    SpikeQueue, Stimulus, StimulusQueue, Synapse, Synapses, Transmitter, build_brain,
+    Activity, BrainClock, BrainConfig, BrainHandles, BrainPlugin, BrainSchedule, CorticalArea,
+    FacePatchId, Feature, Membrane, Modality, Neuron, PendingSpike, Plasticity, PlasticityRule,
+    Region, SpikeQueue, Stimulus, StimulusQueue, Synapse, Synapses, Transmitter, build_brain,
     lesion_region, observe,
 };
 
@@ -141,12 +141,7 @@ fn stdp_potentiates_pre_before_post() {
                 first_spike_time: Some(0.01),
             },
             Synapses {
-                outgoing: vec![Synapse {
-                    target: post,
-                    weight: 0.5,
-                    delay: 0.001,
-                    transmitter: Transmitter::Glutamate,
-                }],
+                outgoing: vec![Synapse::new(post, 0.5, 0.001, Transmitter::Glutamate)],
             },
             Plasticity {
                 rule: PlasticityRule::Stdp,
@@ -164,14 +159,15 @@ fn stdp_potentiates_pre_before_post() {
 
 #[test]
 fn face_patches_are_selective_to_faces() {
-    let (mut face_app, _) = run_case(Some(face_stimulus()), None, 120);
-    let (mut object_app, _) = run_case(Some(object_stimulus()), None, 120);
+    let (mut face_app, _) = run_case(Some(face_stimulus()), None, 300);
+    let (mut object_app, _) = run_case(Some(object_stimulus()), None, 300);
 
     let face_mf = observe::region_trace(face_app.world_mut(), Region::FacePatch(FacePatchId::Mf));
     let object_mf =
         observe::region_trace(object_app.world_mut(), Region::FacePatch(FacePatchId::Mf));
+    assert!(face_mf > 0.01, "face stimulus drove nothing: {face_mf}");
     assert!(
-        face_mf > object_mf + 0.05,
+        object_mf < face_mf * 0.5,
         "face={face_mf}, object={object_mf}"
     );
 }
@@ -202,14 +198,15 @@ fn face_hierarchy_fires_back_to_front() {
 
 #[test]
 fn lesioning_mf_reduces_am_response() {
-    let (mut intact, _) = run_case(Some(face_stimulus()), None, 120);
-    let (mut lesioned, _) = run_case(Some(face_stimulus()), Some(FacePatchId::Mf), 120);
+    let (mut intact, _) = run_case(Some(face_stimulus()), None, 300);
+    let (mut lesioned, _) = run_case(Some(face_stimulus()), Some(FacePatchId::Mf), 300);
 
     let intact_am = observe::region_trace(intact.world_mut(), Region::FacePatch(FacePatchId::Am));
     let lesioned_am =
         observe::region_trace(lesioned.world_mut(), Region::FacePatch(FacePatchId::Am));
+    assert!(intact_am > 0.005, "intact AM never responded: {intact_am}");
     assert!(
-        intact_am > lesioned_am,
+        lesioned_am < intact_am * 0.5,
         "intact={intact_am}, lesioned={lesioned_am}"
     );
 }
@@ -219,4 +216,48 @@ fn brainstem_pacemaker_produces_rhythm() {
     let (mut app, _) = run_case(None, None, 150);
     let count = observe::region_spike_count(app.world_mut(), Region::Brainstem);
     assert!(count > 0, "pacemaker never fired");
+}
+
+fn face_stimulus_with(intensity: f32) -> Stimulus {
+    let mut stimulus = face_stimulus();
+    stimulus.intensity = intensity;
+    stimulus
+}
+
+#[test]
+fn firing_rate_scales_with_stimulus_intensity() {
+    let counts: Vec<u64> = [0.3_f32, 0.6, 1.0]
+        .iter()
+        .map(|intensity| {
+            let (mut app, _) = run_case(Some(face_stimulus_with(*intensity)), None, 300);
+            observe::region_spike_count(app.world_mut(), Region::Cortex(CorticalArea::V1))
+        })
+        .collect();
+
+    assert!(counts[0] > 0, "最低强度不应完全没有反应: {counts:?}");
+    assert!(
+        counts[0] < counts[1] && counts[1] < counts[2],
+        "强度未转化为连续的发放率: {counts:?}"
+    );
+}
+
+#[test]
+fn stdp_weights_do_not_saturate() {
+    let (app, handles) = run_case(Some(face_stimulus()), None, 400);
+    let mut weights = Vec::new();
+    for entity in &handles.face_patches[&FacePatchId::Pl] {
+        if let Some(synapses) = app.world().get::<Synapses>(*entity) {
+            weights.extend(synapses.outgoing.iter().map(|synapse| synapse.weight));
+        }
+    }
+
+    assert!(!weights.is_empty(), "PL 没有出站突触");
+    let max = weights.iter().copied().fold(f32::MIN, f32::max);
+    let min = weights.iter().copied().fold(f32::MAX, f32::min);
+    assert!(max < 1.99, "权重顶到硬上界: max={max}");
+    assert!(
+        max - min > 0.2,
+        "权重塌缩为单一值: min={min}, max={max}, n={}",
+        weights.len()
+    );
 }

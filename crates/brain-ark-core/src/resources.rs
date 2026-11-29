@@ -89,12 +89,18 @@ pub struct StimulusQueue {
 pub struct SimConfig {
     /// 固定步长（s）。
     pub dt: f32,
-    /// 每 tick 向静息电位的泄漏比例。
-    pub leak: f32,
+    /// 膜时间常数（s）。每 tick 向静息电位泄漏 `dt / tau_membrane`。
+    pub tau_membrane: f32,
     /// 不应期（s）。
     pub refractory: f32,
-    /// 单位电荷。
+    /// 单位电荷（mV）。
     pub spike_charge: f32,
+    /// 脑干起搏器单次注入的电荷（mV），需足以跨过阈值。
+    pub pacemaker_charge: f32,
+    /// 强度为 1.0 时感觉神经元每 tick 获得的电流（mV/tick）。
+    pub drive_gain: f32,
+    /// 刺激驱动的持续时间（s）。
+    pub drive_duration: f32,
     /// 权重下界。
     pub weight_min: f32,
     /// 权重上界。
@@ -105,6 +111,8 @@ pub struct SimConfig {
     pub stdp_a_minus: f32,
     /// STDP 时间窗（s）。
     pub stdp_tau: f32,
+    /// STDP 迹的最长回溯倍数（以 `stdp_tau` 为单位）。
+    pub stdp_history: f32,
     /// BOLD 代理迹时间常数。
     pub trace_tau: f32,
     /// 稳态目标激活率。
@@ -117,18 +125,29 @@ impl Default for SimConfig {
     fn default() -> Self {
         Self {
             dt: 0.001,
-            leak: 0.5,
+            tau_membrane: 0.02,
             refractory: 0.005,
-            spike_charge: 20.0,
+            spike_charge: 9.0,
+            pacemaker_charge: 18.0,
+            drive_gain: 3.6,
+            drive_duration: 0.02,
             weight_min: -2.0,
             weight_max: 2.0,
             stdp_a_plus: 0.02,
             stdp_a_minus: 0.015,
             stdp_tau: 0.05,
+            stdp_history: 5.0,
             trace_tau: 0.02,
             homeostasis_target: 0.1,
             homeostasis_rate: 0.001,
         }
+    }
+}
+
+impl SimConfig {
+    /// 每 tick 的泄漏比例。
+    pub fn leak_ratio(&self) -> f32 {
+        (self.dt / self.tau_membrane).clamp(0.0, 1.0)
     }
 }
 
