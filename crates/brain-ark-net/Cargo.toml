@@ -1,0 +1,16 @@
+[package]
+name = "brain-ark-net"
+description = "Brain Ark 的跨终端通信层：定序协调器与分片驱动"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+brain-ark-core = { path = "../brain-ark-core" }
+bevy_app.workspace = true
+bevy_ecs.workspace = true
+
+[lints]
+workspace = true

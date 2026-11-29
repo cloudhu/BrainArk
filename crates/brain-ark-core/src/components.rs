@@ -7,6 +7,39 @@ use bevy_ecs::entity::Entity;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Neuron;
 
+/// 神经元的全局身份，跨进程、跨分片稳定。
+///
+/// 不能拿 `Entity` 当身份：它由「索引 + 代际」组成，只在自己的 `World` 里有效。
+/// 两个进程各自建同一颗脑时编号碰巧相同也不能依赖——一旦某侧先裁剪掉一批实体，
+/// Bevy 会把空出的槽位分配给后来的神经元，同一条突触就会指到另一个细胞身上，
+/// 而这种错不会报错，只会让结果悄悄偏移。
+///
+/// 编号在建网时按**构造顺序**分配。只要配置与种子相同，任何进程算出的编号都一致，
+/// 因此编号本身就是拓扑的一部分，不需要额外同步。
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NeuronId(pub u64);
+
+impl NeuronId {
+    /// 以 `(脑区槽位, 区内序号)` 拼出编号。
+    ///
+    /// 高 32 位放槽位、低 32 位放序号，是为了让「按编号排序」等价于「按脑区再按
+    /// 区内顺序排序」——规范序因此天然把同一脑区的脉冲排在一起，跨片消息可以
+    /// 按区间切分，而不必逐条查路由表。
+    pub const fn from_parts(slot: u32, ordinal: u32) -> Self {
+        Self((slot as u64) << 32 | ordinal as u64)
+    }
+
+    /// 脑区槽位。
+    pub const fn slot(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    /// 区内序号。
+    pub const fn ordinal(self) -> u32 {
+        self.0 as u32
+    }
+}
+
 /// 标记：该神经元可接受外部刺激注入。
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SensoryInput;
@@ -124,6 +157,85 @@ pub enum Region {
     FacePatch(FacePatchId),
 }
 
+impl Region {
+    /// 稳定的脑区槽位，用于拼装 [`NeuronId`]。
+    ///
+    /// 这个映射一旦发布就**不能重排**：编号是拓扑的一部分，改了会让旧实验的
+    /// 编号与磁盘上的记录错位。新增脑区只能追加到末尾。
+    pub const fn slot(&self) -> u32 {
+        match self {
+            Self::Brainstem => 0,
+            Self::Cerebellum => 1,
+            Self::Thalamus => 2,
+            Self::Hippocampus => 3,
+            Self::Amygdala => 4,
+            Self::Cortex(area) => 5 + area.slot(),
+            Self::FacePatch(id) => 15 + id.slot(),
+        }
+    }
+
+    /// 全部脑区，按槽位顺序。
+    pub fn all() -> Vec<Self> {
+        let mut all = vec![
+            Self::Brainstem,
+            Self::Cerebellum,
+            Self::Thalamus,
+            Self::Hippocampus,
+            Self::Amygdala,
+        ];
+        all.extend(CorticalArea::all().into_iter().map(Self::Cortex));
+        all.extend(FacePatchId::all().into_iter().map(Self::FacePatch));
+        all
+    }
+
+    /// 按功能系统编排的顺序，供分片切分使用。
+    ///
+    /// 与 [`Region::all`] 的区别是这里把「视觉皮层 + 面孔斑块」放在一起，
+    /// 再把听觉、语言、晚期视觉、边缘系统依次排开。按这个顺序连续切分，
+    /// 跨片连接才会落在少数几条主通路上；若按槽位切成两片，V1 与面孔斑块
+    /// 会被切开——那恰好是视觉通路里最粗的一条。
+    pub fn functional_order() -> Vec<Self> {
+        let mut order = vec![
+            Self::Brainstem,
+            Self::Cerebellum,
+            Self::Thalamus,
+            Self::Cortex(CorticalArea::V1),
+            Self::Cortex(CorticalArea::V2),
+        ];
+        order.extend(FacePatchId::all().into_iter().map(Self::FacePatch));
+        order.extend(
+            [
+                CorticalArea::A1,
+                CorticalArea::A2,
+                CorticalArea::Wernicke,
+                CorticalArea::Broca,
+                CorticalArea::Readout,
+                CorticalArea::V4,
+                CorticalArea::It,
+                CorticalArea::Motor,
+            ]
+            .into_iter()
+            .map(Self::Cortex),
+        );
+        order.push(Self::Hippocampus);
+        order.push(Self::Amygdala);
+        order
+    }
+
+    /// 面板与日志使用的短标签。
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Brainstem => "脑干",
+            Self::Cerebellum => "小脑",
+            Self::Thalamus => "丘脑",
+            Self::Hippocampus => "海马",
+            Self::Amygdala => "杏仁核",
+            Self::Cortex(area) => area.label(),
+            Self::FacePatch(id) => id.label(),
+        }
+    }
+}
+
 /// 皮层分区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CorticalArea {
@@ -153,6 +265,56 @@ pub enum CorticalArea {
     Readout,
 }
 
+impl CorticalArea {
+    /// 稳定的皮层槽位。与 [`Region::slot`] 同理，只能追加不能重排。
+    pub const fn slot(self) -> u32 {
+        match self {
+            Self::V1 => 0,
+            Self::V2 => 1,
+            Self::V4 => 2,
+            Self::It => 3,
+            Self::Motor => 4,
+            Self::A1 => 5,
+            Self::A2 => 6,
+            Self::Wernicke => 7,
+            Self::Broca => 8,
+            Self::Readout => 9,
+        }
+    }
+
+    /// 全部皮层分区，按槽位顺序。
+    pub fn all() -> Vec<Self> {
+        vec![
+            Self::V1,
+            Self::V2,
+            Self::V4,
+            Self::It,
+            Self::Motor,
+            Self::A1,
+            Self::A2,
+            Self::Wernicke,
+            Self::Broca,
+            Self::Readout,
+        ]
+    }
+
+    /// 短标签。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "V1",
+            Self::V2 => "V2",
+            Self::V4 => "V4",
+            Self::It => "IT",
+            Self::Motor => "M1",
+            Self::A1 => "A1",
+            Self::A2 => "A2",
+            Self::Wernicke => "韦尼克",
+            Self::Broca => "布洛卡",
+            Self::Readout => "读出层",
+        }
+    }
+}
+
 /// 面孔斑块标识，对应猕猴颞下皮层的经典分区。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FacePatchId {
@@ -169,6 +331,17 @@ pub enum FacePatchId {
 }
 
 impl FacePatchId {
+    /// 稳定的斑块槽位。追加到末尾，不得重排。
+    pub const fn slot(self) -> u32 {
+        match self {
+            Self::Pl => 0,
+            Self::Ml => 1,
+            Self::Mf => 2,
+            Self::Al => 3,
+            Self::Am => 4,
+        }
+    }
+
     /// 返回面板/CLI 使用的短标签。
     pub const fn label(self) -> &'static str {
         match self {
@@ -277,11 +450,45 @@ pub struct FeatureTuning {
     pub gain: f32,
 }
 
+/// 突触后目标。
+///
+/// 同一个 `Vec<Synapse>` 里必须能同时装两种目标：本分片内的神经元用 `Entity`
+/// 直接寻址（热路径，不做哈希查找），分片外的神经元只认 [`NeuronId`]。
+///
+/// 不把两者统一成 `NeuronId`，是因为投递一次脉冲要按目标改膜电位，而
+/// `World::get_mut(Entity)` 是纯索引；换成按编号查表会在每次投递上多一次哈希，
+/// 而跨片目标本来就是少数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Target {
+    /// 同一 `World` 内的神经元。
+    Local(Entity),
+    /// 位于其他分片的神经元，只能按全局编号寻址。
+    Remote(NeuronId),
+}
+
+impl Target {
+    /// 若目标是本分片实体，返回其 `Entity`。
+    pub const fn local(self) -> Option<Entity> {
+        match self {
+            Self::Local(entity) => Some(entity),
+            Self::Remote(_) => None,
+        }
+    }
+
+    /// 目标的全局编号。
+    pub fn id(self, lookup: impl Fn(Entity) -> Option<NeuronId>) -> Option<NeuronId> {
+        match self {
+            Self::Local(entity) => lookup(entity),
+            Self::Remote(id) => Some(id),
+        }
+    }
+}
+
 /// 一条出站突触。
 #[derive(Debug, Clone)]
 pub struct Synapse {
-    /// 突触后神经元。
-    pub target: Entity,
+    /// 突触后目标。
+    pub target: Target,
     /// 突触权重。
     pub weight: f32,
     /// 轴突传导延迟（s）。
@@ -295,8 +502,18 @@ pub struct Synapse {
 }
 
 impl Synapse {
-    /// 以初始权重创建一条尚未结算任何脉冲对的突触。
+    /// 以初始权重创建一条本分片内的突触。
     pub fn new(target: Entity, weight: f32, delay: f32, transmitter: Transmitter) -> Self {
+        Self::with_target(Target::Local(target), weight, delay, transmitter)
+    }
+
+    /// 以初始权重创建一条指向指定全局编号的跨分片突触。
+    pub fn to_remote(target: NeuronId, weight: f32, delay: f32, transmitter: Transmitter) -> Self {
+        Self::with_target(Target::Remote(target), weight, delay, transmitter)
+    }
+
+    /// 以给定目标类型创建突触。
+    pub fn with_target(target: Target, weight: f32, delay: f32, transmitter: Transmitter) -> Self {
         Self {
             target,
             weight,

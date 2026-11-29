@@ -59,3 +59,39 @@ pub fn region_spike_count(world: &mut World, region: Region) -> u64 {
         .map(|activity| activity.spike_count)
         .sum()
 }
+
+/// 统计一个脑区里有几种彼此不同的发放模式。
+///
+/// 神经元数增长不等于表征能力增长。同一特征内全连接时，放大规模只会造出更多
+/// **行为完全相同**的副本：一万个细胞只有一种响应，编的仍是同一个比特。要判断
+/// 容量是否真的变大，必须看有多少种互不相同的模式。
+///
+/// 模式取发放时间序列的位模式做键——差一 tick 也算不同，因为下游读的是时刻，
+/// 不是发放次数。沉默的细胞单独计数而不并入任何一种模式：否则「全场不发放会
+/// 让多样性看起来是 1」这种假象会把结论带偏。
+///
+/// 返回 `(模式数, 有发放的细胞数, 沉默的细胞数)`。
+pub fn pattern_diversity(world: &mut World, region: &Region) -> (usize, usize, usize) {
+    let matching = entities_in_region(world, region);
+    let mut query = world.query_filtered::<&Activity, Without<Destroyed>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut active = 0;
+    let mut silent = 0;
+    for entity in matching {
+        let Ok(activity) = query.get(world, entity) else {
+            continue;
+        };
+        if activity.recent_spikes.is_empty() {
+            silent += 1;
+            continue;
+        }
+        active += 1;
+        let key: Vec<u32> = activity
+            .recent_spikes
+            .iter()
+            .map(|time| time.to_bits())
+            .collect();
+        seen.insert(key);
+    }
+    (seen.len(), active, silent)
+}

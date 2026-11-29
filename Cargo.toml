@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/brain-ark-core", "crates/brain-ark-cli", "crates/brain-ark-viz"]
+members = [
+    "crates/brain-ark-core",
+    "crates/brain-ark-net",
+    "crates/brain-ark-cli",
+    "crates/brain-ark-viz",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,6 +22,9 @@ bevy_egui = "0.43.1"
 egui = "0.36"
 image = "0.25.10"
 rfd = "0.18.0"
+# 数据集索引的落盘格式。版本与 Cargo.lock 里已有的保持一致，不额外拉新包。
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

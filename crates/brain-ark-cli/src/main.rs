@@ -5,8 +5,9 @@ use std::{env, fs, path::PathBuf};
 use bevy_app::App;
 use bevy_ecs::prelude::*;
 use brain_ark_core::{
-    BrainClock, BrainConfig, BrainPlugin, BrainSchedule, FacePatchId, Feature, Metrics, Modality,
-    Region, Stimulus, StimulusQueue, build_brain, lesion_region, observe,
+    BrainClock, BrainConfig, BrainPlugin, BrainSchedule, CorticalArea, FacePatchId, Feature,
+    IdRegistry, Metrics, Modality, NeuronId, Region, ShardMap, Stimulus, StimulusQueue, Synapses,
+    Target, build_brain, build_shard, lesion_region, observe,
 };
 
 #[derive(Debug, Clone)]
@@ -16,6 +17,14 @@ struct Args {
     interval: u64,
     lesion: Option<FacePatchId>,
     seed: u64,
+    /// 规模倍数：默认 1（约 138 个神经元）。
+    scale: usize,
+    /// 每神经元出突触上限；0 表示不限制。
+    fanout: usize,
+    /// 每神经元入突触上限；0 表示不限制。
+    fanin: usize,
+    /// 感觉通道宽度；0 表示跟随 `--scale`（消融时填 1）。
+    sensory: usize,
     out: PathBuf,
 }
 
@@ -23,6 +32,8 @@ struct Args {
 enum StimulusKind {
     Face,
     Object,
+    /// 语音：走听觉通路，用来验证「视觉分片不参与、听觉分片接手」这个方向。
+    Voice,
     None,
 }
 
@@ -34,6 +45,10 @@ impl Default for Args {
             interval: 10,
             lesion: None,
             seed: 42,
+            scale: 1,
+            fanout: 0,
+            fanin: 0,
+            sensory: 0,
             out: PathBuf::from("output/raster.csv"),
         }
     }
@@ -58,10 +73,31 @@ fn parse_args() -> Result<Args, String> {
             "--seed" => {
                 args.seed = value.parse().map_err(|_| "seed 必须是整数".to_string())?;
             }
+            "--scale" => {
+                args.scale = value
+                    .parse()
+                    .map_err(|_| "scale 必须是正整数".to_string())?;
+            }
+            "--fanin" => {
+                args.fanin = value
+                    .parse()
+                    .map_err(|_| "fanin 必须是非负整数".to_string())?;
+            }
+            "--sensory" => {
+                args.sensory = value
+                    .parse()
+                    .map_err(|_| "sensory 必须是非负整数".to_string())?;
+            }
+            "--fanout" => {
+                args.fanout = value
+                    .parse()
+                    .map_err(|_| "fanout 必须是非负整数".to_string())?;
+            }
             "--stimulus" => {
                 args.stimulus = match value.as_str() {
                     "face" => StimulusKind::Face,
                     "object" => StimulusKind::Object,
+                    "voice" => StimulusKind::Voice,
                     "none" => StimulusKind::None,
                     other => return Err(format!("未知刺激类型: {other}")),
                 };
@@ -96,37 +132,313 @@ fn stimulus_for(kind: StimulusKind) -> Option<Stimulus> {
             Modality::Vision,
             &[Feature::Edge, Feature::Orientation],
         )),
+        StimulusKind::Voice => Some(Stimulus::new(
+            Modality::Audition,
+            &[
+                Feature::PitchLow,
+                Feature::PitchMid,
+                Feature::Timbre,
+                Feature::Rhythm,
+            ],
+        )),
         StimulusKind::None => None,
     }
 }
 
-fn write_raster(path: &PathBuf, rows: &[(Entity, Vec<f32>)]) -> Result<(), String> {
+/// 写出脉冲栅格。
+///
+/// 第一列是**全局编号**而不是实体句柄：实体编号只在产生它的进程里有效，
+/// 拿它跨进程比对，两边的行永远对不上。按全局编号写，各分片的栅格合并起来
+/// 才能与单机逐神经元、逐时刻地比对。
+fn write_raster(path: &PathBuf, rows: &[(NeuronId, Vec<f32>)]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let mut content = String::from("entity,spike_times\n");
-    for (entity, times) in rows {
+    let mut content = String::from("neuron_id,spike_times\n");
+    for (id, times) in rows {
         let encoded = times
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(";");
-        let line = format!("{},{encoded}\n", entity.to_bits());
+        let line = format!("{},{encoded}\n", id.0);
         content.push_str(&line);
     }
-    fs::write(path, content).map_err(|error| error.to_string())
+    // 按编号排序：合并多片时不必依赖写入顺序，肉眼比对也方便。
+    let mut lines: Vec<&str> = content.lines().skip(1).collect();
+    lines.sort_unstable();
+    let mut sorted = String::from("neuron_id,spike_times\n");
+    for line in lines {
+        sorted.push_str(line);
+        sorted.push('\n');
+    }
+    fs::write(path, sorted).map_err(|error| error.to_string())
+}
+
+/// 把栅格的行换成以全局编号为键。
+fn with_ids(app: &mut App, rows: Vec<(Entity, Vec<f32>)>) -> Vec<(NeuronId, Vec<f32>)> {
+    let registry = app.world().resource::<IdRegistry>();
+    rows.into_iter()
+        .filter_map(|(entity, times)| registry.id(entity).map(|id| (id, times)))
+        .collect()
 }
 
 fn main() -> Result<(), String> {
+    // 分布式模式用子命令，单机保持原来的纯参数形式：
+    // 旧的命令行、脚本、实验记录都不必改。
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("coordinator") => run_coordinator(&argv[1..]),
+        Some("shard") => run_shard(&argv[1..]),
+        Some("help" | "-h" | "--help") => {
+            print_help();
+            Ok(())
+        }
+        _ => run_single(),
+    }
+}
+
+fn print_help() {
+    println!("脑舟实验运行器");
+    println!(
+        "  单机：  brain-ark-cli [--ticks N] [--stimulus face|object|voice|none] [--interval N] [--seed N] [--scale K] [--fanin K] [--fanout K] [--sensory K] [--lesion PL] [--out 路径]"
+    );
+    println!("  协调器：brain-ark-cli coordinator --listen 127.0.0.1:7100 --shards N --ticks N");
+    println!(
+        "  分片：  brain-ark-cli shard --connect 127.0.0.1:7100 --index 0 --shards N --ticks N [--scale K]"
+    );
+    println!();
+    println!("分片模式下，刺激由各分片按同一份计划各自注入，只有持有对应感觉神经元的分片会响应。");
+    println!("--scale K 把各脑区数量同时放大 K 倍，用于容量测试；各分片必须一致，协调器会核对。");
+    println!(
+        "--fanin K 限制每个神经元的入突触数（默认 0 不限制）。这是让规模变成分工的旋钮：\n\
+         \x20          每个细胞从更大的上游群体里抽到不同子集，同调谐的细胞才会分化出不同响应。\n\
+         \x20          它同时稳住驱动强度——全连接时 V1→Pl 的入度会从 3 涨到 300，直接饱和。"
+    );
+    println!(
+        "--fanout K 限制每个神经元的出突触数（默认 0 不限制）。不限制时突触数随 K 的平方增长，\n\
+         \x20          扩容必须配上它；与 --fanin 同时给时以 fanin 为准。"
+    );
+    println!(
+        "--sensory K 设每条感觉通道的中继细胞数（默认随 --scale）。填 1 就是消融对照：\n\
+         \x20          只加皮层、不加宽入口——此时规模放大十倍，V1 仍只有两种活动模式。"
+    );
+    println!("--balance 按神经元数均衡分区（默认按脑区个数连续切，负载可能差数倍）。");
+}
+
+/// 命令行参数对。
+struct Flags {
+    pairs: Vec<(String, String)>,
+}
+
+/// 不带取值的开关。取值型参数统一是 `--名字 值` 的形式，开关必须单独列出，
+/// 否则 `--balance` 会把后面的 `--index` 当成自己的值。
+const SWITCHES: [&str; 1] = ["--balance"];
+
+impl Flags {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut pairs = Vec::new();
+        let mut iter = args.iter();
+        while let Some(flag) = iter.next() {
+            if !flag.starts_with("--") {
+                return Err(format!("多余的参数: {flag}"));
+            }
+            if SWITCHES.contains(&flag.as_str()) {
+                pairs.push((flag.clone(), String::new()));
+                continue;
+            }
+            let value = iter.next().ok_or_else(|| format!("{flag} 缺少参数值"))?;
+            pairs.push((flag.clone(), value.clone()));
+        }
+        Ok(Self { pairs })
+    }
+
+    fn present(&self, flag: &str) -> bool {
+        self.pairs.iter().any(|(name, _)| name == flag)
+    }
+
+    fn get(&self, flag: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(name, _)| name == flag)
+            .map(|(_, value)| value.as_str())
+    }
+
+    fn number<T: std::str::FromStr>(&self, flag: &str, default: T) -> Result<T, String> {
+        match self.get(flag) {
+            None => Ok(default),
+            Some(value) => value
+                .parse()
+                .map_err(|_| format!("{flag} 需要一个数字，收到 {value}")),
+        }
+    }
+
+    /// 规模与种子。单机、协调器、分片必须用同一个构造入口，
+    /// 否则「分布式 = 单机」的比对就不成立，而差异又极难追。
+    fn config(&self) -> Result<BrainConfig, String> {
+        let scale: usize = self.number("--scale", 1)?;
+        if scale == 0 {
+            return Err("--scale 必须大于 0".to_owned());
+        }
+        let seed: u64 = self.number("--seed", 42)?;
+        let fanout: usize = self.number("--fanout", 0)?;
+        let fanin: usize = self.number("--fanin", 0)?;
+        let sensory: usize = self.number("--sensory", 0)?;
+        let mut config = BrainConfig::scaled(scale)
+            .with_seed(seed)
+            .with_fanin(fanin)
+            .with_fanout(fanout);
+        if sensory > 0 {
+            config = config.with_sensory(sensory);
+        }
+        Ok(config)
+    }
+
+    fn stimulus(&self) -> Result<StimulusKind, String> {
+        match self.get("--stimulus").unwrap_or("face") {
+            "face" => Ok(StimulusKind::Face),
+            "object" => Ok(StimulusKind::Object),
+            "voice" => Ok(StimulusKind::Voice),
+            "none" => Ok(StimulusKind::None),
+            other => Err(format!("未知刺激类型: {other}")),
+        }
+    }
+}
+
+fn run_coordinator(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args)?;
+    let listen = flags.get("--listen").unwrap_or("127.0.0.1:7100").to_owned();
+    let shards: usize = flags.number("--shards", 2)?;
+    let ticks: u64 = flags.number("--ticks", 200)?;
+    if shards == 0 {
+        return Err("--shards 必须大于 0".to_owned());
+    }
+
+    let config = flags.config()?;
+    let map = if flags.present("--balance") {
+        ShardMap::balanced(&config, shards)
+    } else {
+        ShardMap::contiguous(shards)
+    };
+    println!("协调器监听 {listen}：等待 {shards} 个分片，推进 {ticks} tick");
+    let loads = map.loads(&config);
+    for (index, load) in loads.iter().enumerate() {
+        let regions: Vec<&str> = map.regions(index).iter().map(Region::label).collect();
+        println!("  分片 {index}：{load} 个神经元 · {}", regions.join("、"));
+    }
+
+    let summary = brain_ark_net::serve(&listen, &map, ticks, |done| {
+        if done == ticks || done % 50 == 0 {
+            println!("  tick {done}/{ticks}");
+        }
+    })
+    .map_err(|error| error.to_string())?;
+
+    let per_tick = summary.elapsed.as_secs_f64() * 1000.0 / summary.ticks.max(1) as f64;
+    println!(
+        "汇总：tick={} 发放={} 投递={} 跨片={} 神经元={:?} 耗时={:.3}s（{:.3} ms/tick）",
+        summary.ticks,
+        summary.spikes,
+        summary.delivered,
+        summary.cross,
+        summary.neurons,
+        summary.elapsed.as_secs_f64(),
+        per_tick
+    );
+    Ok(())
+}
+
+fn run_shard(args: &[String]) -> Result<(), String> {
+    let flags = Flags::parse(args)?;
+    let connect = flags
+        .get("--connect")
+        .unwrap_or("127.0.0.1:7100")
+        .to_owned();
+    let index: usize = flags.number("--index", 0)?;
+    let shards: usize = flags.number("--shards", 2)?;
+    let ticks: u64 = flags.number("--ticks", 200)?;
+    let interval: u64 = flags.number("--interval", 5)?;
+    let stimulus = flags.stimulus()?;
+    let config = flags.config()?;
+    let out = PathBuf::from(flags.get("--out").unwrap_or("output/shard.csv"));
+
+    if index >= shards {
+        return Err(format!("--index {index} 超出 --shards {shards}"));
+    }
+    let map = if flags.present("--balance") {
+        ShardMap::balanced(&config, shards)
+    } else {
+        ShardMap::contiguous(shards)
+    };
+
+    let mut app = App::new();
+    app.add_plugins(BrainPlugin);
+    let handles = build_shard(app.world_mut(), &config, &map, index)
+        .map_err(|error| format!("分片构建失败：{error}"))?;
+    let neurons = app.world().resource::<IdRegistry>().len();
+
+    let plan = match stimulus_for(stimulus) {
+        Some(stimulus) => brain_ark_net::Plan::periodic(stimulus, interval),
+        None => brain_ark_net::Plan::default(),
+    };
+    let client = brain_ark_net::Shard::connect(&connect, index as u32, shards as u32)
+        .map_err(|error| format!("连接 {connect} 失败：{error}"))?;
+    let summary = client
+        .run(&mut app, ticks, &plan, &config)
+        .map_err(|error| error.to_string())?;
+
+    let rows = observe::spike_raster(app.world_mut());
+    let raster = with_ids(&mut app, rows);
+    write_raster(&out, &raster)?;
+    println!(
+        "分片 {index}：神经元={neurons}（V1={} 面孔={} 听觉={}）tick={} 发放={} 投递={} 计算={:.3}s 墙钟={:.3}s",
+        handles.v1.len(),
+        handles.face_patches.values().map(Vec::len).sum::<usize>(),
+        handles.a1.len(),
+        summary.ticks,
+        summary.spikes,
+        summary.delivered,
+        summary.compute.as_secs_f64(),
+        summary.elapsed.as_secs_f64()
+    );
+    println!("raster_written={}", out.display());
+    Ok(())
+}
+
+/// 统计全网突触条数，本地与跨片分开。
+///
+/// 扩容的真实成本正比于突触数而不是神经元数：每 tick 的积分与可塑性都要逐条
+/// 走一遍。只报神经元数会让人误以为「翻倍只多一倍开销」。
+fn count_synapses(world: &mut World) -> (usize, usize) {
+    let mut query = world.query::<&Synapses>();
+    let (mut local, mut remote) = (0_usize, 0_usize);
+    for synapses in query.iter(world) {
+        for synapse in &synapses.outgoing {
+            match synapse.target {
+                Target::Local(_) => local += 1,
+                Target::Remote(_) => remote += 1,
+            }
+        }
+    }
+    (local, remote)
+}
+
+fn run_single() -> Result<(), String> {
     let args = parse_args()?;
     let mut app = App::new();
     app.add_plugins(BrainPlugin);
 
-    let config = BrainConfig {
-        seed: args.seed,
-        ..BrainConfig::default()
-    };
+    let mut config = BrainConfig::scaled(args.scale)
+        .with_seed(args.seed)
+        .with_fanin(args.fanin)
+        .with_fanout(args.fanout);
+    // `--sensory 0` 表示跟随规模；填 1 就是「只加皮层、不加宽入口」的消融对照。
+    if args.sensory > 0 {
+        config = config.with_sensory(args.sensory);
+    }
+    let build_start = std::time::Instant::now();
     let _handles = build_brain(app.world_mut(), &config);
+    let build = build_start.elapsed();
 
     if let Some(id) = args.lesion {
         let count = lesion_region(
@@ -137,6 +449,9 @@ fn main() -> Result<(), String> {
     }
 
     let stimulus = stimulus_for(args.stimulus);
+    // 只计调度本身：建网与导出栅格都在这段之外，否则规模一放大，
+    // 「每 tick 多久」会被一次性的构建成本稀释成一个好看但无意义的数。
+    let mut compute = std::time::Duration::ZERO;
     for tick in 0..args.ticks {
         if tick % args.interval == 0
             && let Some(sample) = stimulus.as_ref()
@@ -146,7 +461,9 @@ fn main() -> Result<(), String> {
                 .pending
                 .push(sample.clone());
         }
+        let clock = std::time::Instant::now();
         app.world_mut().run_schedule(BrainSchedule);
+        compute += clock.elapsed();
     }
 
     let (tick, time, total_spikes, delivered) = {
@@ -159,7 +476,8 @@ fn main() -> Result<(), String> {
             metrics.delivered,
         )
     };
-    let raster = observe::spike_raster(app.world_mut());
+    let rows = observe::spike_raster(app.world_mut());
+    let raster = with_ids(&mut app, rows);
     let v1 = observe::region_trace(
         app.world_mut(),
         Region::Cortex(brain_ark_core::CorticalArea::V1),
@@ -167,15 +485,38 @@ fn main() -> Result<(), String> {
     let mf = observe::region_trace(app.world_mut(), Region::FacePatch(FacePatchId::Mf));
     let am = observe::region_trace(app.world_mut(), Region::FacePatch(FacePatchId::Am));
 
+    let neurons = app.world().resource::<IdRegistry>().len();
+    let (synapses, remote_synapses) = count_synapses(app.world_mut());
     println!(
-        "ticks={} time={:.3}s spikes={} delivered={} raster_rows={}",
+        "ticks={} time={:.3}s spikes={} delivered={} raster_rows={} neurons={neurons} \
+         synapses={synapses} remote_synapses={remote_synapses} build={:.3}s",
         tick,
         time,
         total_spikes,
         delivered,
-        raster.len()
+        raster.len(),
+        build.as_secs_f64()
+    );
+    // 计算耗时与总计都报：前者说明算力花在哪，后者说明端到端等待有多重。
+    println!(
+        "compute={:.3}s（{:.3} ms/tick）",
+        compute.as_secs_f64(),
+        compute.as_secs_f64() * 1000.0 / args.ticks.max(1) as f64
     );
     println!("trace_v1={v1:.4} trace_mf={mf:.4} trace_am={am:.4}");
+    // 神经元数增长不等于容量增长：同特征全连接下，多出来的细胞只是同一响应的
+    // 副本。把「模式数/神经元数」报出来，才能判断这次放大到底买到了什么。
+    let (v1_patterns, v1_active, v1_silent) =
+        observe::pattern_diversity(app.world_mut(), &Region::Cortex(CorticalArea::V1));
+    let (v2_patterns, v2_active, v2_silent) =
+        observe::pattern_diversity(app.world_mut(), &Region::Cortex(CorticalArea::V2));
+    let (am_patterns, am_active, am_silent) =
+        observe::pattern_diversity(app.world_mut(), &Region::FacePatch(FacePatchId::Am));
+    println!(
+        "patterns_v1={v1_patterns}（发放 {v1_active} 沉默 {v1_silent}）\
+         patterns_v2={v2_patterns}（发放 {v2_active} 沉默 {v2_silent}）\
+         patterns_am={am_patterns}（发放 {am_active} 沉默 {am_silent}）"
+    );
 
     write_raster(&args.out, &raster)?;
     println!("raster_written={}", args.out.display());

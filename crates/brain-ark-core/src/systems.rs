@@ -3,11 +3,12 @@
 use bevy_ecs::{entity::Entity, prelude::*, world::World};
 
 use crate::components::{
-    Activity, Destroyed, Drive, FeatureTuning, Glial, Kind, Membrane, Modality, Pacemaker,
-    Plasticity, PlasticityRule, Region, SensoryInput, Synapses,
+    Activity, Destroyed, Drive, FeatureTuning, Kind, Membrane, Modality, NeuronId, Pacemaker,
+    Plasticity, PlasticityRule, Region, SensoryInput, Synapses, Target,
 };
 use crate::resources::{
-    BrainClock, Metrics, Neurochemicals, PendingSpike, SimConfig, SpikeQueue, StimulusQueue,
+    BrainClock, Emission, GlialClearance, Metrics, Neurochemicals, PendingSpike, RemoteActivity,
+    SimConfig, SpikeQueue, SpikeRouting, StimulusQueue,
 };
 
 /// 推进仿真时钟。
@@ -41,9 +42,16 @@ pub fn sense_stimuli(
 }
 
 /// 膜电位积分、阈值发放与不应期。
+///
+/// 发放产生的脉冲先收集成 [`Emission`] 并按 `(突触前编号, 突触下标)` 排序，
+/// 再决定是直接投递还是交给协调器。排序这一步不是洁癖：投递是对膜电位做浮点
+/// 加法，加法顺序不同、最低位就不同，而「同种子可复现」正是全部实验对照的前提。
+/// 若沿用 Bevy 的遍历顺序，顺序会随实体所属的 archetype 变化——加一个新组件就
+/// 可能重排，分布式下更无从对齐。
 pub fn integrate_and_fire(
     mut neurons: Query<
         (
+            &NeuronId,
             &mut Membrane,
             &mut Activity,
             Option<Mut<Plasticity>>,
@@ -59,7 +67,11 @@ pub fn integrate_and_fire(
     mut metrics: ResMut<Metrics>,
 ) {
     let modulation = 1.0 + neuro.dopamine;
-    for (mut membrane, mut activity, plasticity, synapses, drive) in neurons.iter_mut() {
+    // 复用上一 tick 的缓冲区，避免每 tick 重新分配。
+    let mut emissions = std::mem::take(&mut spikes.scratch);
+    emissions.clear();
+
+    for (id, mut membrane, mut activity, plasticity, synapses, drive) in neurons.iter_mut() {
         membrane.refractory_left = (membrane.refractory_left - cfg.dt).max(0.0);
         if membrane.refractory_left > 0.0 {
             membrane.potential = membrane.resting;
@@ -89,19 +101,43 @@ pub fn integrate_and_fire(
             state.last_spike_time = clock.time;
         }
         if let Some(synapses) = synapses {
-            for synapse in &synapses.outgoing {
+            for (index, synapse) in synapses.outgoing.iter().enumerate() {
                 let charge =
                     synapse.weight * synapse.transmitter.scale() * cfg.spike_charge * modulation;
-                spikes.pending.push(PendingSpike::new(
-                    synapse.target,
+                emissions.push(Emission {
+                    pre: *id,
+                    index: index as u32,
+                    target: synapse.target,
                     charge,
-                    clock.time + synapse.delay,
-                ));
+                    inhibitory: charge < 0.0,
+                    arrive_at: clock.time + synapse.delay,
+                });
             }
         }
         membrane.potential = membrane.resting;
         membrane.refractory_left = membrane.refractory;
     }
+
+    emissions.sort_unstable_by_key(|spike| (spike.pre, spike.index));
+
+    if spikes.routing == SpikeRouting::Direct {
+        for emission in &emissions {
+            match emission.target.local() {
+                Some(entity) => spikes.pending.push(PendingSpike::with_kind(
+                    entity,
+                    emission.charge,
+                    emission.inhibitory,
+                    emission.arrive_at,
+                )),
+                // 单机模式下不该出现远端目标：出现了说明用分片建网却按单机驱动，
+                // 静默丢弃会让结果缺一块而看不出原因，故在调试构建里直接断言。
+                None => debug_assert!(false, "单机路由遇到跨分片目标 {:?}", emission.target),
+            }
+        }
+    } else {
+        spikes.outbound.append(&mut emissions);
+    }
+    spikes.scratch = emissions;
 }
 
 /// 按传导延迟投递脉冲到突触后膜。
@@ -148,6 +184,7 @@ pub fn deliver_spikes(
 pub fn apply_plasticity(
     mut senders: Query<(&mut Synapses, &Activity, Option<&Plasticity>)>,
     receivers: Query<&Activity>,
+    remote: Res<RemoteActivity>,
     cfg: Res<SimConfig>,
 ) {
     let span = cfg.stdp_tau * cfg.stdp_history;
@@ -164,10 +201,16 @@ pub fn apply_plasticity(
         let pre_last = pre.last_spike();
 
         for synapse in &mut synapses.outgoing {
-            let Ok(post) = receivers.get(synapse.target) else {
-                continue;
+            // 突触后可能在别的分片：那边只回传放电时间戳，不搬整个 `Activity`。
+            // STDP 只用到「最近一次」与「严格早于某时刻的最近一次」，两者都只依赖
+            // 时间戳，因此回传时间与持有完整组件在数值上等价。
+            let post_last = match synapse.target {
+                Target::Local(entity) => match receivers.get(entity) {
+                    Ok(post) => post.last_spike(),
+                    Err(_) => continue,
+                },
+                Target::Remote(id) => remote.last_spike(id),
             };
-            let post_last = post.last_spike();
 
             // LTP：每个突触后脉冲结算一次，突触前取不晚于它的最近脉冲。
             if post_last != synapse.settled_post {
@@ -195,7 +238,14 @@ pub fn apply_plasticity(
             let Some(t_pre) = pre_last else {
                 continue;
             };
-            let Some(t_post) = post.latest_before(t_pre) else {
+            let post_before = match synapse.target {
+                Target::Local(entity) => receivers
+                    .get(entity)
+                    .ok()
+                    .and_then(|post| post.latest_before(t_pre)),
+                Target::Remote(id) => remote.latest_before(id, t_pre),
+            };
+            let Some(t_post) = post_before else {
                 continue;
             };
             let delta = t_pre - t_post;
@@ -238,11 +288,13 @@ pub fn region_dynamics(
 pub fn homeostasis(
     mut neurons: Query<(&mut Membrane, &Activity, &Kind), Without<Destroyed>>,
     mut neuro: ResMut<Neurochemicals>,
-    glia: Query<&Glial>,
+    clearance: Res<GlialClearance>,
     cfg: Res<SimConfig>,
 ) {
-    let glia_count = glia.iter().count().max(1) as f32;
-    let clearance = glia.iter().map(|g| g.clearance).sum::<f32>() / glia_count;
+    // 清除率取全局常量而非现场统计本分片的胶质细胞：分片后均值只会覆盖本片，
+    // 递质衰减速率随之分叉，几十个 tick 后两边浓度就差了可见的量，
+    // 而这种偏差不会触发任何断言，只表现为「分布式结果略有不同」。
+    let clearance = clearance.0;
     neuro.dopamine *= 1.0 - clearance;
     neuro.serotonin *= 1.0 - clearance;
     neuro.gaba *= 1.0 - clearance;

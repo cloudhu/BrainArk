@@ -3,9 +3,9 @@
 use bevy_app::App;
 use brain_ark_core::{
     Activity, BrainClock, BrainConfig, BrainHandles, BrainPlugin, BrainSchedule, CorticalArea,
-    FacePatchId, Feature, Membrane, Modality, Neuron, PendingSpike, Plasticity, PlasticityRule,
-    Region, SpikeQueue, Stimulus, StimulusQueue, Synapse, Synapses, Transmitter, build_brain,
-    lesion_region, observe,
+    FacePatchId, Feature, Membrane, Modality, Neuron, NeuronId, PendingSpike, Plasticity,
+    PlasticityRule, Region, SpikeQueue, Stimulus, StimulusQueue, Synapse, Synapses, Transmitter,
+    build_brain, lesion_region, observe,
 };
 
 fn face_stimulus() -> Stimulus {
@@ -66,6 +66,7 @@ fn membrane_fires_when_threshold_crossed() {
         .world_mut()
         .spawn((
             Neuron,
+            NeuronId(1),
             Membrane::new(-70.0, -55.0),
             Activity::default(),
             Synapses::default(),
@@ -90,6 +91,7 @@ fn refractory_period_blocks_immediate_refire() {
         .world_mut()
         .spawn((
             Neuron,
+            NeuronId(1),
             Membrane::new(-70.0, -55.0),
             Activity::default(),
             Synapses::default(),
@@ -118,6 +120,7 @@ fn stdp_potentiates_pre_before_post() {
         .world_mut()
         .spawn((
             Neuron,
+            NeuronId(2),
             Activity {
                 recent_spikes: vec![0.02],
                 trace: 0.0,
@@ -130,6 +133,7 @@ fn stdp_potentiates_pre_before_post() {
         .world_mut()
         .spawn((
             Neuron,
+            NeuronId(1),
             Activity {
                 recent_spikes: vec![0.01],
                 trace: 0.0,
@@ -319,7 +323,12 @@ fn inhibitory_input_clamps_at_gaba_reversal() {
     app.add_plugins(BrainPlugin);
     let entity = app
         .world_mut()
-        .spawn((Neuron, Membrane::new(-70.0, -10.0), Activity::default()))
+        .spawn((
+            Neuron,
+            NeuronId(1),
+            Membrane::new(-70.0, -10.0),
+            Activity::default(),
+        ))
         .id();
 
     for _ in 0..40 {

@@ -2235,6 +2235,7 @@ dependencies = [
  "bevy_app",
  "bevy_ecs",
  "brain-ark-core",
+ "brain-ark-net",
 ]
 
 [[package]]
@@ -2243,6 +2244,15 @@ version = "0.1.0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
+]
+
+[[package]]
+name = "brain-ark-net"
+version = "0.1.0"
+dependencies = [
+ "bevy_app",
+ "bevy_ecs",
+ "brain-ark-core",
 ]
 
 [[package]]
@@ -2255,6 +2265,8 @@ dependencies = [
  "egui",
  "image",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
