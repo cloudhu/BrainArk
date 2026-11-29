@@ -703,7 +703,7 @@ pub fn module_ui(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
         Route::Image => image_module(ui, state, ctx),
         Route::Audio => audio_module(ui, state, ctx),
         Route::Language => language_module(ui, state),
-        Route::Home => {}
+        Route::Home | Route::Inspector => {}
     }
 }
 

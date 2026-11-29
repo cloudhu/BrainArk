@@ -9,6 +9,7 @@
 // 对外行为的说明放在模块级注释与各页函数的文档里。
 #![allow(missing_docs)]
 
+pub mod inspector;
 pub mod learn;
 pub mod test;
 
@@ -62,6 +63,8 @@ pub enum Route {
     Audio,
     /// 语言。
     Language,
+    /// 模型检视器：调度、实体与组件。
+    Inspector,
 }
 
 impl Route {
@@ -71,6 +74,7 @@ impl Route {
             Self::Image => "图像",
             Self::Audio => "音频",
             Self::Language => "语言",
+            Self::Inspector => "模型",
         }
     }
 
@@ -80,6 +84,7 @@ impl Route {
             Self::Image => "面孔身份判定",
             Self::Audio => "声纹身份判定",
             Self::Language => "词汇近义判定",
+            Self::Inspector => "模型架构检视",
         }
     }
 
@@ -88,11 +93,19 @@ impl Route {
             Self::Home | Self::Image => ACCENT,
             Self::Audio => Color32::from_rgb(150, 130, 255),
             Self::Language => Color32::from_rgb(120, 205, 160),
+            // 橙色刻意不给任何模态：切到这一页不是换一种能力，而是换一种视角。
+            Self::Inspector => Color32::from_rgb(255, 170, 100),
         }
     }
 
     /// 顶栏导航顺序。
-    pub const ALL: [Self; 4] = [Self::Home, Self::Image, Self::Audio, Self::Language];
+    pub const ALL: [Self; 5] = [
+        Self::Home,
+        Self::Image,
+        Self::Audio,
+        Self::Language,
+        Self::Inspector,
+    ];
 }
 
 /// 子界面标签。
@@ -132,7 +145,10 @@ impl Default for UiState {
 
 /// 注册界面资源与系统。
 pub fn plugin(app: &mut App) {
-    app.init_resource::<UiState>().add_systems(
+    app.init_resource::<UiState>();
+    // 检视器持有独立 App，不是 Send，只能挂非发送资源。
+    app.world_mut().init_non_send::<inspector::InspectorHost>();
+    app.add_systems(
         EguiPrimaryContextPass,
         (configure_fonts, bootstrap, dashboard).chain(),
     );
@@ -183,7 +199,11 @@ fn configure_fonts(mut contexts: EguiContexts, mut initialized: Local<bool>) {
     *initialized = true;
 }
 
-fn bootstrap(mut state: ResMut<UiState>, mut contexts: EguiContexts) {
+fn bootstrap(
+    mut state: ResMut<UiState>,
+    mut contexts: EguiContexts,
+    mut host: NonSendMut<inspector::InspectorHost>,
+) {
     if !state.image.gallery.is_empty() {
         return;
     }
@@ -230,6 +250,11 @@ fn bootstrap(mut state: ResMut<UiState>, mut contexts: EguiContexts) {
             "learn-idle" => {
                 state.route = Route::Image;
                 state.tab = Tab::Learn;
+            }
+            "inspector" => {
+                state.route = Route::Inspector;
+                // 预热：空表格看不出列宽是否对齐，也看不出耗时条有没有画出来。
+                host.state.warmup(400);
             }
             _ => {}
         }
@@ -339,7 +364,11 @@ pub fn activation_row(ui: &mut Ui, label: &str, value: f32, color: Color32) {
 
 // ---------------------------------------------------------------- 装配
 
-fn dashboard(mut contexts: EguiContexts, mut state: ResMut<UiState>) {
+fn dashboard(
+    mut contexts: EguiContexts,
+    mut state: ResMut<UiState>,
+    mut host: NonSendMut<inspector::InspectorHost>,
+) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
@@ -383,6 +412,7 @@ fn dashboard(mut contexts: EguiContexts, mut state: ResMut<UiState>) {
             Route::Image | Route::Audio | Route::Language => {
                 test::module_ui(ui, &mut state, &context);
             }
+            Route::Inspector => inspector::inspector_ui(ui, &mut host.state),
         });
 }
 
@@ -416,7 +446,8 @@ fn header_ui(ui: &mut Ui, state: &mut UiState) {
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if state.route != Route::Home {
+            let has_tabs = !matches!(state.route, Route::Home | Route::Inspector);
+            if has_tabs {
                 for tab in [Tab::Learn, Tab::Test] {
                     let active = state.tab == tab;
                     let label = match tab {
@@ -439,12 +470,12 @@ fn header_ui(ui: &mut Ui, state: &mut UiState) {
                     }
                 }
                 ui.add_space(8.0);
-                ui.label(
-                    RichText::new(state.route.capability())
-                        .size(12.0)
-                        .color(state.route.accent()),
-                );
             }
+            ui.label(
+                RichText::new(state.route.capability())
+                    .size(12.0)
+                    .color(state.route.accent()),
+            );
         });
     });
 }
@@ -469,7 +500,8 @@ fn home_ui(ui: &mut Ui, state: &mut UiState) {
     ui.label(RichText::new("选择一个模态").size(20.0).strong());
     ui.label(
         RichText::new(
-            "人脑的能力不止于识别面孔。三个模态各自独立进入，每个模态下分「测试」与「学习」两个子界面。",
+            "人脑的能力不止于识别面孔。三个模态各自独立进入，每个模态下分「测试」与「学习」两个子界面；\
+             「模型」不是第四种能力，而是把网络内部摊开来看。",
         )
         .size(12.0)
         .color(TEXT_DIM),
@@ -480,7 +512,12 @@ fn home_ui(ui: &mut Ui, state: &mut UiState) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for route in [Route::Image, Route::Audio, Route::Language] {
+                for route in [
+                    Route::Image,
+                    Route::Audio,
+                    Route::Language,
+                    Route::Inspector,
+                ] {
                     let rect_size = vec2(320.0, 172.0);
                     let (rect, response) = ui.allocate_exact_size(rect_size, Sense::click());
                     let hot = response.hovered();
@@ -523,28 +560,30 @@ fn home_card(ui: &mut Ui, state: &mut UiState, route: Route) {
     ui.label(RichText::new(route.capability()).size(13.0).strong());
     ui.add_space(4.0);
 
-    let (samples, description) = match route {
+    // 第四张卡不是「再一种能力」，而是换一个视角看同一个模型，
+    // 所以左下角那行不写「内置样例 N 项」，写它到底能看到什么。
+    let (info, description) = match route {
         Route::Image => (
-            state.image.gallery.len(),
+            format!("内置样例 {} 项", state.image.gallery.len()),
             "颞叶面孔斑块：判断两张照片是否同一个人。",
         ),
         Route::Audio => (
-            state.audio.clips.len(),
+            format!("内置样例 {} 项", state.audio.clips.len()),
             "听觉皮层 A1/A2：判断两段语音是否同一说话人。",
         ),
         Route::Language => (
-            state.language.words.len(),
+            format!("内置样例 {} 项", state.language.words.len()),
             "韦尼克—布洛卡通路：判断两个词是否近义。",
         ),
-        Route::Home => (0, ""),
+        Route::Inspector => (
+            "8 个仿真系统 · 逐 tick 采样".to_owned(),
+            "ECS 内部：每个实体的组件、权重与膜电位，每个系统的耗时与遍历量。",
+        ),
+        Route::Home => (String::new(), ""),
     };
     ui.label(RichText::new(description).size(11.0).color(TEXT_DIM));
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(format!("内置样例 {samples} 项"))
-            .size(11.0)
-            .color(TEXT_DIM),
-    );
+    ui.label(RichText::new(info).size(11.0).color(TEXT_DIM));
     ui.add_space(6.0);
 
     let last = match route {
@@ -560,12 +599,18 @@ fn home_card(ui: &mut Ui, state: &mut UiState, route: Route) {
             .language
             .result
             .map(|result| format!("最近：{:.1}%", result.fused_similarity * 100.0)),
-        Route::Home => None,
+        Route::Inspector | Route::Home => None,
     };
     let has_last = last.is_some();
     ui.label(
-        RichText::new(last.unwrap_or_else(|| "尚未测试".to_owned()))
-            .size(11.0)
-            .color(if has_last { DIFF_COLOR } else { TEXT_DIM }),
+        RichText::new(last.unwrap_or_else(|| {
+            if route == Route::Inspector {
+                "随时可进入".to_owned()
+            } else {
+                "尚未测试".to_owned()
+            }
+        }))
+        .size(11.0)
+        .color(if has_last { DIFF_COLOR } else { TEXT_DIM }),
     );
 }
