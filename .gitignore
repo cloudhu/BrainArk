@@ -2,3 +2,6 @@
 /output/
 *.csv
 /.workbuddy/
+# `cargo run -p brain-ark-viz --example make_demo` 的可复现产物
+/demo_faces/
+/.tmp_*.png

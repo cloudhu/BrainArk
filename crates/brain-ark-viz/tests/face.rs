@@ -1,75 +1,14 @@
 //! 身份比对测试：确定性、否定用例（异人必须判为异人）与有裕度的分离。
+//!
+//! 刺激来自 `brain_ark_viz::samples`，与界面里展示的是同一批图；改生成器会同时
+//! 影响界面演示与这里的断言，这正是我们要的一致性。
 
 use brain_ark_viz::face::{
     FaceFeatures, SAME_PERSON_THRESHOLD, Verdict, compare, extract_features_from_image,
     simulate_pair,
 };
-use image::{DynamicImage, GrayImage, Luma};
-
-fn ellipse(img: &mut GrayImage, cx: i32, cy: i32, rx: i32, ry: i32, value: u8, background: u8) {
-    for y in (cy - ry)..=(cy + ry) {
-        for x in (cx - rx)..=(cx + rx) {
-            if x < 0 || y < 0 || x >= 112 || y >= 112 {
-                continue;
-            }
-            let nx = f64::from(x - cx) / f64::from(rx.max(1));
-            let ny = f64::from(y - cy) / f64::from(ry.max(1));
-            if nx * nx + ny * ny <= 1.0 {
-                let filled = if value > background {
-                    value
-                } else {
-                    background
-                };
-                img.put_pixel(x as u32, y as u32, Luma([filled]));
-            }
-        }
-    }
-}
-
-/// 合成人脸：身份决定五官布局，variation 给出同身份的轻微抖动。
-fn face(identity: usize, variation: u32) -> DynamicImage {
-    let background = 50;
-    let mut img = GrayImage::from_pixel(112, 112, Luma([background]));
-    let jitter =
-        |k: u32| -> i32 { (variation.wrapping_mul(5).wrapping_add(k) % 3).cast_signed() - 1 };
-
-    let eye_dx = [24, 7, 17, 10][identity];
-    let eye_y = [30, 46, 38, 52][identity];
-    let eye_r = [6, 3, 5, 4][identity];
-    let mouth_y = [88, 62, 76, 56][identity];
-    let mouth_w = [22, 7, 16, 10][identity];
-
-    ellipse(&mut img, 56, 56, 38, 48, 95, background);
-    ellipse(
-        &mut img,
-        56 - eye_dx + jitter(1),
-        eye_y + jitter(2),
-        eye_r,
-        eye_r - 1,
-        215,
-        background,
-    );
-    ellipse(
-        &mut img,
-        56 + eye_dx + jitter(3),
-        eye_y + jitter(4),
-        eye_r,
-        eye_r - 1,
-        215,
-        background,
-    );
-    ellipse(&mut img, 56 + jitter(5), 62, 3, 9, 175, background);
-    ellipse(
-        &mut img,
-        56 + jitter(6),
-        mouth_y,
-        mouth_w,
-        3,
-        195,
-        background,
-    );
-    DynamicImage::ImageLuma8(img)
-}
+use brain_ark_viz::samples::sample_face as face;
+use image::DynamicImage;
 
 fn signature(features: &FaceFeatures) -> brain_ark_viz::face::FaceSignature {
     brain_ark_viz::face::simulate(features, 42)
