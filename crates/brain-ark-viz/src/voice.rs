@@ -385,6 +385,40 @@ pub fn load_wav(path: &Path) -> Result<(Vec<f32>, u32), String> {
     decode_wav(&bytes)
 }
 
+/// 把单声道浮点采样编码成 16-bit PCM 的 WAV。
+///
+/// 与 [`decode_wav`] 成对存在：内置语音要落盘进数据集库，就必须写出解码器自己
+/// 认得的格式。刻意只支持一种最简单的排布（单声道、16-bit、无附加块），因为
+/// 唯一的消费者就是本项目自己的解码器。
+pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // 未压缩 PCM
+    bytes.extend_from_slice(&1_u16.to_le_bytes()); // 单声道
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // 字节率
+    bytes.extend_from_slice(&2_u16.to_le_bytes()); // 块对齐
+    bytes.extend_from_slice(&16_u16.to_le_bytes()); // 位深
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        // 超范围要夹住而不是回绕：回绕会把一个响亮的正峰翻成负峰，听起来是爆音；
+        // 夹住最多只是削顶，听感上温和得多。
+        //
+        // 乘 32768 而不是 32767：解码端按 32768 归一化，两端必须对称。用 32767 时
+        // 每个采样都会被系统性地读小 1/32768，往返误差从半格涨到一格半。
+        let scaled = (sample.clamp(-1.0, 1.0) * 32_768.0).round();
+        let value = scaled.clamp(-32_768.0, 32_767.0) as i16;
+        bytes.extend_from_slice(&value.to_le_bytes());
+    }
+    bytes
+}
+
 // ---------------------------------------------------------------- 特征提取
 
 /// Goertzel 单频能量，避免为 24 个子带引入一整个 FFT 实现。

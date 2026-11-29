@@ -112,9 +112,9 @@ fn dataset(
     fn(&BrainHandles) -> Vec<Entity>,
 ) {
     match route {
-        // 检视器没有学习页。走到这里说明导航放行了不该放行的状态，
+        // 检视器与数据页都没有学习页。走到这里说明导航放行了不该放行的状态，
         // 返回空训练集而不是 panic——空集在界面上表现为「0 个样本」，能看出来。
-        Route::Inspector => (
+        Route::Inspector | Route::Dataset => (
             BrainConfig::default(),
             Vec::new(),
             |handles: &BrainHandles| handles.v1.clone(),
@@ -301,7 +301,7 @@ const fn task_text(route: Route) -> &'static str {
         Route::Image => "任务：把 4 个身份的面孔分到各自所属的类别",
         Route::Audio => "任务：把 4 位说话人的语音分到各自所属的类别",
         Route::Language => "任务：把 24 个词按词类（名词 / 动词 / 形容词）归类",
-        Route::Home | Route::Inspector => "",
+        Route::Home | Route::Inspector | Route::Dataset => "",
     }
 }
 
@@ -314,10 +314,10 @@ struct Setup {
 
 const fn setup(route: Route) -> Setup {
     match route {
-        Route::Inspector => Setup {
+        Route::Inspector | Route::Dataset => Setup {
             items: 0,
             classes: 0,
-            note: "检视器不参与训练",
+            note: "这一页不参与训练",
         },
         Route::Image | Route::Home => Setup {
             items: 8,

@@ -5,3 +5,5 @@
 # `cargo run -p brain-ark-viz --example make_demo` 的可复现产物
 /demo_faces/
 /.tmp_*.png
+# 数据集库：内容随用户变化，索引里的相对路径只在本机有意义
+/datasets/

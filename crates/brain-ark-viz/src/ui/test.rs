@@ -12,13 +12,15 @@
 // 显示输入（结果行、结论、配色、动作回传），拆成结构体只会把调用处变得更长。
 #![allow(clippy::missing_errors_doc, clippy::too_many_arguments)]
 
-use std::path::{Path, PathBuf};
+use std::fmt::Write as _;
+use std::path::Path;
 
 use egui::{
     Align, Button, Color32, Context, CornerRadius, Id, Layout, Margin, Rect, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, TextureHandle, Ui, Vec2, pos2,
 };
 
+use crate::dataset::{Dataset, ImportReport, Kind, Split};
 use crate::face::{self, FaceFeatures, FaceSignature};
 use crate::lexicon::{self, LanguageSignature};
 use crate::ui::{
@@ -30,23 +32,20 @@ use crate::voice::{self, VoiceFeatures, VoiceSignature};
 /// 本地照片上屏时的最长边上限。
 const TEXTURE_MAX_EDGE: u32 = 720;
 
-/// 样本来源。
-#[derive(Debug, Clone)]
+/// 样本来源。库里只有两类：随程序内置的，和用户放进去的。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
     /// 随程序内置。
-    BuiltIn,
-    /// 本地文件。
-    Uploaded(PathBuf),
+    Builtin,
+    /// 用户导入。
+    Library,
 }
 
 impl Origin {
-    fn text(&self) -> String {
+    const fn text(self) -> &'static str {
         match self {
-            Self::BuiltIn => "内置样例".to_owned(),
-            Self::Uploaded(path) => path.file_name().map_or_else(
-                || "本地文件".to_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            ),
+            Self::Builtin => "内置样例",
+            Self::Library => "数据集",
         }
     }
 }
@@ -74,17 +73,33 @@ impl Preview {
 /// 一张卡片的呈现数据。
 pub struct CardView<'a> {
     pub label: &'a str,
-    pub origin: String,
+    pub origin: &'a str,
     pub preview: Preview,
     pub badge: Option<(&'static str, Color32)>,
+}
+
+/// 库里的条目在卡片上带的角标。
+///
+/// 训练集样本也允许拿来比对（自检时有用），但必须标出来：拿训练集评估，
+/// 准确率必然虚高，而这个界面上恰恰最容易被这个数字骗到。
+pub fn split_badge(split: Split) -> Option<(&'static str, Color32)> {
+    match split {
+        Split::Train => Some(("训练集", crate::ui::WARM)),
+        Split::Test => None,
+        Split::Unassigned => Some(("未分配", Color32::from_rgb(120, 128, 144))),
+    }
 }
 
 // ---------------------------------------------------------------- 图像
 
 /// 图像库条目。
 pub struct GalleryItem {
+    /// 对应数据集条目编号，同步时用来恢复 A/B 选择。
+    pub entry_id: u64,
     pub label: String,
     pub origin: Origin,
+    /// 所属集合，决定卡片角标。
+    pub split: Split,
     pub features: FaceFeatures,
     pub texture: TextureHandle,
 }
@@ -97,27 +112,62 @@ pub struct ImageState {
     pub result: Option<face::Comparison>,
     pub sig_a: Option<FaceSignature>,
     pub sig_b: Option<FaceSignature>,
+    /// 已同步的库版本，`None` 表示还没同步过。
+    pub revision: Option<u64>,
+    /// 读取失败的条目，界面上用一行小字交代，不能静默跳过。
+    pub failures: Vec<String>,
 }
 
 impl ImageState {
-    pub fn load_builtin(&mut self, ctx: &Context) {
-        for sample in crate::samples::SAMPLES {
-            let face = crate::samples::sample_face(sample.identity, sample.variation);
-            let features = face::extract_features_from_image(&face);
-            let texture = upload_texture(
-                ctx,
-                sample.label,
-                &crate::samples::upscaled(&face, crate::ui::SAMPLE_UPSCALE),
-            );
+    /// 从数据集库重建样本列表。
+    ///
+    /// 库版本没变就直接返回——这是每帧都会调用的路径，不能每次都解码图片、
+    /// 上传纹理。版本一变就整表重建，不做增量：漏掉一种增量情况会出现
+    /// 「条目已删但图还在」，比多花几十毫秒糟得多。
+    pub fn sync(&mut self, store: &Dataset, ctx: &Context) {
+        if self.revision == Some(store.revision()) {
+            return;
+        }
+        self.revision = Some(store.revision());
+        let a_id = self
+            .a
+            .and_then(|index| self.gallery.get(index))
+            .map(|item| item.entry_id);
+        let b_id = self
+            .b
+            .and_then(|index| self.gallery.get(index))
+            .map(|item| item.entry_id);
+
+        self.gallery.clear();
+        self.failures.clear();
+        for entry in store.filtered(Kind::Image, None) {
+            let Some(path) = store.path_of(entry) else {
+                continue;
+            };
+            let Ok(image) = image::open(&path) else {
+                self.failures.push(entry.title.clone());
+                continue;
+            };
+            let features = face::extract_features_from_image(&image);
+            let texture = upload_texture(ctx, &entry.title, &texture_source(&image));
             self.gallery.push(GalleryItem {
-                label: sample.label.to_owned(),
-                origin: Origin::BuiltIn,
+                entry_id: entry.id,
+                label: entry.title.clone(),
+                origin: if entry.builtin {
+                    Origin::Builtin
+                } else {
+                    Origin::Library
+                },
+                split: entry.split,
                 features,
                 texture,
             });
         }
-    }
 
+        self.a = a_id.and_then(|id| self.gallery.iter().position(|item| item.entry_id == id));
+        self.b = b_id.and_then(|id| self.gallery.iter().position(|item| item.entry_id == id));
+        self.invalidate();
+    }
     pub fn toggle(&mut self, index: usize) {
         self.invalidate();
         (self.a, self.b) = toggle_slot(self.a, self.b, index);
@@ -139,36 +189,17 @@ impl ImageState {
         self.sig_a = Some(sig_a);
         self.sig_b = Some(sig_b);
     }
-
-    pub fn import(&mut self, ctx: &Context, paths: &[PathBuf]) -> Result<usize, String> {
-        let mut last = None;
-        for path in paths {
-            let image =
-                image::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            let features = face::extract_features_from_image(&image);
-            let label = path.file_stem().map_or_else(
-                || "未命名".to_owned(),
-                |stem| stem.to_string_lossy().into_owned(),
-            );
-            let texture = upload_texture(ctx, &label, &texture_source(&image));
-            self.gallery.push(GalleryItem {
-                label,
-                origin: Origin::Uploaded(path.clone()),
-                features,
-                texture,
-            });
-            last = Some(self.gallery.len() - 1);
-        }
-        last.ok_or_else(|| "未选择文件".to_owned())
-    }
 }
 
 // ---------------------------------------------------------------- 音频
 
 /// 音频库条目。
 pub struct AudioClip {
+    /// 对应数据集条目编号。
+    pub entry_id: u64,
     pub label: String,
     pub origin: Origin,
+    pub split: Split,
     pub features: VoiceFeatures,
     /// 降采样后的波形，仅用于绘制。
     pub wave: Vec<f32>,
@@ -182,20 +213,56 @@ pub struct AudioState {
     pub result: Option<voice::VoiceComparison>,
     pub sig_a: Option<VoiceSignature>,
     pub sig_b: Option<VoiceSignature>,
+    /// 已同步的库版本。
+    pub revision: Option<u64>,
+    /// 读取失败的条目。
+    pub failures: Vec<String>,
 }
 
 impl AudioState {
-    pub fn load_builtin(&mut self) {
-        for sample in voice::VOICE_SAMPLES {
-            let pcm = voice::synthesize(sample.speaker, sample.utterance);
-            let features = voice::extract_features(&pcm, voice::SYNTH_SAMPLE_RATE);
+    /// 从数据集库重建音频列表。语义同 [`ImageState::sync`]。
+    pub fn sync(&mut self, store: &Dataset, _ctx: &Context) {
+        if self.revision == Some(store.revision()) {
+            return;
+        }
+        self.revision = Some(store.revision());
+        let a_id = self
+            .a
+            .and_then(|index| self.clips.get(index))
+            .map(|clip| clip.entry_id);
+        let b_id = self
+            .b
+            .and_then(|index| self.clips.get(index))
+            .map(|clip| clip.entry_id);
+
+        self.clips.clear();
+        self.failures.clear();
+        for entry in store.filtered(Kind::Audio, None) {
+            let Some(path) = store.path_of(entry) else {
+                continue;
+            };
+            let Ok((pcm, sample_rate)) = voice::load_wav(&path) else {
+                self.failures.push(entry.title.clone());
+                continue;
+            };
+            let features = voice::extract_features(&pcm, sample_rate);
             self.clips.push(AudioClip {
-                label: sample.label.to_owned(),
-                origin: Origin::BuiltIn,
+                entry_id: entry.id,
+                label: entry.title.clone(),
+                origin: if entry.builtin {
+                    Origin::Builtin
+                } else {
+                    Origin::Library
+                },
+                split: entry.split,
                 features,
                 wave: downsample(&pcm, 240),
             });
         }
+
+        self.a = a_id.and_then(|id| self.clips.iter().position(|clip| clip.entry_id == id));
+        self.b = b_id.and_then(|id| self.clips.iter().position(|clip| clip.entry_id == id));
+        self.invalidate();
     }
 
     pub fn toggle(&mut self, index: usize) {
@@ -219,43 +286,71 @@ impl AudioState {
         self.sig_a = Some(sig_a);
         self.sig_b = Some(sig_b);
     }
-
-    pub fn import(&mut self, paths: &[PathBuf]) -> Result<usize, String> {
-        let mut last = None;
-        for path in paths {
-            let (pcm, sample_rate) = voice::load_wav(path)?;
-            let features = voice::extract_features(&pcm, sample_rate);
-            let label = path.file_stem().map_or_else(
-                || "未命名".to_owned(),
-                |stem| stem.to_string_lossy().into_owned(),
-            );
-            self.clips.push(AudioClip {
-                label,
-                origin: Origin::Uploaded(path.clone()),
-                features,
-                wave: downsample(&pcm, 240),
-            });
-            last = Some(self.clips.len() - 1);
-        }
-        last.ok_or_else(|| "未选择文件".to_owned())
-    }
 }
 
 // ---------------------------------------------------------------- 语言
 
+/// 语言库条目。
+pub struct WordItem {
+    /// 对应数据集条目编号。
+    pub entry_id: u64,
+    /// 词本身。
+    pub word: String,
+    /// 词类，取自内置词表；库外词条没有。
+    pub class: Option<&'static str>,
+    /// 语义特征。库外词条没有语义坐标，只能标成不可比对。
+    pub features: Option<lexicon::WordFeatures>,
+    pub split: Split,
+}
+
 #[derive(Default)]
 pub struct LanguageState {
-    pub words: Vec<&'static str>,
+    pub words: Vec<WordItem>,
     pub a: Option<usize>,
     pub b: Option<usize>,
     pub result: Option<lexicon::LanguageComparison>,
     pub sig_a: Option<LanguageSignature>,
     pub sig_b: Option<LanguageSignature>,
+    /// 已同步的库版本。
+    pub revision: Option<u64>,
 }
 
 impl LanguageState {
-    pub fn load_builtin(&mut self) {
-        self.words = lexicon::words();
+    /// 从数据集库重建词表。
+    ///
+    /// 库里的词条可以随便加，但只有内置词表里的词有语义坐标——语义是手工
+    /// 标定的，不是一个能从字形算出来的量。库外词条照样显示，标成「无特征」，
+    /// 点了会明确说不能比对，而不是给出一个凭空捏造的相似度。
+    pub fn sync(&mut self, store: &Dataset) {
+        if self.revision == Some(store.revision()) {
+            return;
+        }
+        self.revision = Some(store.revision());
+        let a_id = self
+            .a
+            .and_then(|index| self.words.get(index))
+            .map(|item| item.entry_id);
+        let b_id = self
+            .b
+            .and_then(|index| self.words.get(index))
+            .map(|item| item.entry_id);
+
+        self.words.clear();
+        for entry in store.filtered(Kind::Text, None) {
+            let word = entry.title.clone();
+            let found = lexicon::lookup(&word);
+            self.words.push(WordItem {
+                entry_id: entry.id,
+                class: found.map(|item| item.class.label()),
+                features: lexicon::features_by_word(&word),
+                split: entry.split,
+                word,
+            });
+        }
+
+        self.a = a_id.and_then(|id| self.words.iter().position(|item| item.entry_id == id));
+        self.b = b_id.and_then(|id| self.words.iter().position(|item| item.entry_id == id));
+        self.invalidate();
     }
 
     pub fn toggle(&mut self, index: usize) {
@@ -273,8 +368,13 @@ impl LanguageState {
         let (Some(a), Some(b)) = (self.a, self.b) else {
             return Err("请先选定两个词".to_owned());
         };
-        let fa = lexicon::features_by_word(self.words[a]).ok_or("词不在词表中".to_owned())?;
-        let fb = lexicon::features_by_word(self.words[b]).ok_or("词不在词表中".to_owned())?;
+        let feats = |item: &WordItem| {
+            item.features
+                .clone()
+                .ok_or_else(|| format!("「{}」不在内置词表里，没有语义坐标，无法比对", item.word))
+        };
+        let fa = feats(&self.words[a])?;
+        let fb = feats(&self.words[b])?;
         let (sig_a, sig_b) = lexicon::simulate_pair(&fa, &fb, 42);
         self.result = Some(lexicon::compare(&sig_a, &sig_b));
         self.sig_a = Some(sig_a);
@@ -458,7 +558,7 @@ fn slot_card(ui: &mut Ui, tag: &str, color: Color32, card: Option<&CardView<'_>>
                         ui.label(chip(tag, color));
                         ui.label(RichText::new(shorten(card.label, 14)).size(13.0).strong());
                     });
-                    ui.label(RichText::new(&card.origin).size(11.0).color(TEXT_DIM));
+                    ui.label(RichText::new(card.origin).size(11.0).color(TEXT_DIM));
                 });
             });
         }
@@ -577,7 +677,7 @@ fn gallery_card(
                         ui.label(chip(tag, color));
                     }
                     ui.label(
-                        RichText::new(shorten(&card.origin, 16))
+                        RichText::new(shorten(card.origin, 16))
                             .size(11.0)
                             .color(TEXT_DIM),
                     );
@@ -601,7 +701,7 @@ fn gallery_card(
     hit.clicked()
 }
 
-fn preview(ui: &mut Ui, preview: &Preview, edge: f32) -> egui::Response {
+pub(crate) fn preview(ui: &mut Ui, preview: &Preview, edge: f32) -> egui::Response {
     match preview {
         Preview::Texture(texture) => {
             let (rect, response) = ui.allocate_exact_size(Vec2::splat(edge), Sense::click());
@@ -641,7 +741,7 @@ fn preview(ui: &mut Ui, preview: &Preview, edge: f32) -> egui::Response {
     }
 }
 
-fn draw_wave(ui: &Ui, rect: Rect, wave: &[f32], color: Color32) {
+pub(crate) fn draw_wave(ui: &Ui, rect: Rect, wave: &[f32], color: Color32) {
     if wave.len() < 2 {
         return;
     }
@@ -694,20 +794,20 @@ fn activation_panel(ui: &mut Ui, traces: &[(String, f32)], accent: Color32) {
 
 // ---------------------------------------------------------------- 装配
 
-pub fn module_ui(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
+pub fn module_ui(ui: &mut Ui, state: &mut UiState, ctx: &Context, store: &mut Dataset) {
     if state.tab == Tab::Learn {
         crate::ui::learn::learning_ui(ui, state);
         return;
     }
     match state.route {
-        Route::Image => image_module(ui, state, ctx),
-        Route::Audio => audio_module(ui, state, ctx),
-        Route::Language => language_module(ui, state),
-        Route::Home | Route::Inspector => {}
+        Route::Image => image_module(ui, state, ctx, store),
+        Route::Audio => audio_module(ui, state, ctx, store),
+        Route::Language => language_module(ui, state, store),
+        Route::Home | Route::Inspector | Route::Dataset => {}
     }
 }
 
-fn image_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
+fn image_module(ui: &mut Ui, state: &mut UiState, ctx: &Context, store: &mut Dataset) {
     let cards: Vec<CardView<'_>> = state
         .image
         .gallery
@@ -716,7 +816,7 @@ fn image_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
             label: &item.label,
             origin: item.origin.text(),
             preview: Preview::Texture(item.texture.clone()),
-            badge: None,
+            badge: split_badge(item.split),
         })
         .collect();
 
@@ -791,20 +891,26 @@ fn image_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
                 .add_filter("图像", &["png", "jpg", "jpeg", "bmp", "webp"])
                 .pick_files()
             {
-                match state.image.import(ctx, &paths) {
-                    Ok(index) => {
-                        state.image.toggle(index);
-                        state.status = format!("已导入 {} 张照片", paths.len());
-                    }
-                    Err(message) => state.status = format!("导入失败：{message}"),
+                // 导入即入库：测试页不再有一份自己的临时列表。
+                let report = store.import_paths(Kind::Image, Split::Test, &paths);
+                state.image.sync(store, ctx);
+                if let Some(id) = report.added.last()
+                    && let Some(index) = state
+                        .image
+                        .gallery
+                        .iter()
+                        .position(|item| item.entry_id == *id)
+                {
+                    state.image.toggle(index);
                 }
+                state.status = import_status(&report);
             }
         }
         None => {}
     }
 }
 
-fn audio_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
+fn audio_module(ui: &mut Ui, state: &mut UiState, ctx: &Context, store: &mut Dataset) {
     let cards: Vec<CardView<'_>> = state
         .audio
         .clips
@@ -813,7 +919,7 @@ fn audio_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
             label: &clip.label,
             origin: clip.origin.text(),
             preview: Preview::Wave(clip.wave.clone()),
-            badge: None,
+            badge: split_badge(clip.split),
         })
         .collect();
 
@@ -888,13 +994,18 @@ fn audio_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
                 .add_filter("WAV", &["wav"])
                 .pick_files()
             {
-                match state.audio.import(&paths) {
-                    Ok(index) => {
-                        state.audio.toggle(index);
-                        state.status = format!("已导入 {} 段音频", paths.len());
-                    }
-                    Err(message) => state.status = format!("导入失败：{message}"),
+                let report = store.import_paths(Kind::Audio, Split::Test, &paths);
+                state.audio.sync(store, ctx);
+                if let Some(id) = report.added.last()
+                    && let Some(index) = state
+                        .audio
+                        .clips
+                        .iter()
+                        .position(|clip| clip.entry_id == *id)
+                {
+                    state.audio.toggle(index);
                 }
+                state.status = import_status(&report);
             }
         }
         None => {}
@@ -902,17 +1013,17 @@ fn audio_module(ui: &mut Ui, state: &mut UiState, ctx: &Context) {
     let _ = ctx;
 }
 
-fn language_module(ui: &mut Ui, state: &mut UiState) {
+fn language_module(ui: &mut Ui, state: &mut UiState, store: &mut Dataset) {
     let cards: Vec<CardView<'_>> = state
         .language
         .words
         .iter()
-        .map(|word| CardView {
-            label: word,
-            origin: lexicon::lookup(word)
-                .map_or_else(String::new, |entry| entry.class.label().to_owned()),
-            preview: Preview::Word((*word).to_owned()),
-            badge: None,
+        .map(|item| CardView {
+            label: &item.word,
+            // 库外词条没有词类，也不能比对。写「无特征」比留空更诚实。
+            origin: item.class.unwrap_or("无特征 · 不在词表"),
+            preview: Preview::Word(item.word.clone()),
+            badge: split_badge(item.split),
         })
         .collect();
 
@@ -953,7 +1064,7 @@ fn language_module(ui: &mut Ui, state: &mut UiState) {
     );
     if let Some(index) = take_clicked(ui) {
         state.language.toggle(index);
-        state.status = format!("已选择：{}", state.language.words[index]);
+        state.status = format!("已选择：{}", state.language.words[index].word);
         return;
     }
     match action {
@@ -984,9 +1095,35 @@ fn language_module(ui: &mut Ui, state: &mut UiState) {
             state.language.invalidate();
             "已把 A 复制到 B".clone_into(&mut state.status);
         }
-        Some(Action::Import) => "语言模块使用内置词表，暂不支持导入".clone_into(&mut state.status),
+        Some(Action::Import) => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("词表", &["txt"])
+                .pick_file()
+            {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let report = store.import_words(Split::Test, &text);
+                        state.language.sync(store);
+                        state.status = import_status(&report);
+                    }
+                    Err(error) => state.status = format!("读取失败：{error}"),
+                }
+            }
+        }
         None => {}
     }
+}
+
+/// 导入结果的统一说法：入库几条，失败时附上第一条原因。
+///
+/// 只报第一条是因为状态栏只有一行，而同一批失败通常出自同一个原因
+/// （格式不对、目录没写权限）。完整清单在数据集页里能看到。
+fn import_status(report: &ImportReport) -> String {
+    let mut text = report.message();
+    if let Some(first) = report.rejected.first() {
+        let _ = write!(text, "；{first}");
+    }
+    text
 }
 
 /// 取出并清除本帧的卡片点击。
@@ -1057,7 +1194,11 @@ fn language_traces(state: &UiState) -> Vec<(String, f32)> {
 
 // ---------------------------------------------------------------- 工具
 
-fn upload_texture(ctx: &Context, name: &str, image: &image::DynamicImage) -> TextureHandle {
+pub(crate) fn upload_texture(
+    ctx: &Context,
+    name: &str,
+    image: &image::DynamicImage,
+) -> TextureHandle {
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
     let pixels =
@@ -1065,7 +1206,7 @@ fn upload_texture(ctx: &Context, name: &str, image: &image::DynamicImage) -> Tex
     ctx.load_texture(name.to_owned(), pixels, egui::TextureOptions::LINEAR)
 }
 
-fn texture_source(image: &image::DynamicImage) -> image::DynamicImage {
+pub(crate) fn texture_source(image: &image::DynamicImage) -> image::DynamicImage {
     let longest = image.width().max(image.height());
     if longest <= TEXTURE_MAX_EDGE {
         return image.clone();
@@ -1078,7 +1219,7 @@ fn texture_source(image: &image::DynamicImage) -> image::DynamicImage {
     )
 }
 
-fn downsample(samples: &[f32], buckets: usize) -> Vec<f32> {
+pub(crate) fn downsample(samples: &[f32], buckets: usize) -> Vec<f32> {
     if samples.is_empty() || buckets == 0 {
         return Vec::new();
     }

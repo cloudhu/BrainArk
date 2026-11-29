@@ -9,6 +9,7 @@
 // 对外行为的说明放在模块级注释与各页函数的文档里。
 #![allow(missing_docs)]
 
+pub mod dataset;
 pub mod inspector;
 pub mod learn;
 pub mod test;
@@ -38,6 +39,8 @@ pub const WARM: Color32 = Color32::from_rgb(255, 176, 88);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(148, 158, 176);
 /// 亮底上的深色文字。
 pub const INK: Color32 = Color32::from_rgb(16, 19, 25);
+/// 深色面板上的正文色。与 `INK` 语义相反，不能互相顶替。
+pub const TEXT: Color32 = Color32::from_rgb(226, 232, 242);
 /// 「属于同一类」的结论色。
 pub const SAME_COLOR: Color32 = Color32::from_rgb(228, 100, 100);
 /// 「不属于同一类」的结论色。
@@ -65,6 +68,8 @@ pub enum Route {
     Language,
     /// 模型检视器：调度、实体与组件。
     Inspector,
+    /// 数据集库：训练集与测试集的增删改查。
+    Dataset,
 }
 
 impl Route {
@@ -75,6 +80,7 @@ impl Route {
             Self::Audio => "音频",
             Self::Language => "语言",
             Self::Inspector => "模型",
+            Self::Dataset => "数据",
         }
     }
 
@@ -85,6 +91,7 @@ impl Route {
             Self::Audio => "声纹身份判定",
             Self::Language => "词汇近义判定",
             Self::Inspector => "模型架构检视",
+            Self::Dataset => "数据资产管理",
         }
     }
 
@@ -95,16 +102,19 @@ impl Route {
             Self::Language => Color32::from_rgb(120, 205, 160),
             // 橙色刻意不给任何模态：切到这一页不是换一种能力，而是换一种视角。
             Self::Inspector => Color32::from_rgb(255, 170, 100),
+            // 青色同理：数据是资产，不是能力。
+            Self::Dataset => Color32::from_rgb(120, 200, 214),
         }
     }
 
     /// 顶栏导航顺序。
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Home,
         Self::Image,
         Self::Audio,
         Self::Language,
         Self::Inspector,
+        Self::Dataset,
     ];
 }
 
@@ -126,6 +136,7 @@ pub struct UiState {
     pub audio: test::AudioState,
     pub language: test::LanguageState,
     pub learning: learn::LearningState,
+    pub data: dataset::DatasetView,
     pub status: String,
 }
 
@@ -138,6 +149,7 @@ impl Default for UiState {
             audio: test::AudioState::default(),
             language: test::LanguageState::default(),
             learning: learn::LearningState::default(),
+            data: dataset::DatasetView::default(),
             status: "就绪".to_owned(),
         }
     }
@@ -146,6 +158,9 @@ impl Default for UiState {
 /// 注册界面资源与系统。
 pub fn plugin(app: &mut App) {
     app.init_resource::<UiState>();
+    // 库在启动时打开一次：目录建好、索引读进内存，之后的读写都走这个实例。
+    // 索引损坏时它自己会降级成空库并留一条 note，不阻塞程序启动。
+    app.insert_resource(crate::dataset::Dataset::open(crate::dataset::default_root()));
     // 检视器持有独立 App，不是 Send，只能挂非发送资源。
     app.world_mut().init_non_send::<inspector::InspectorHost>();
     app.add_systems(
@@ -203,18 +218,46 @@ fn bootstrap(
     mut state: ResMut<UiState>,
     mut contexts: EguiContexts,
     mut host: NonSendMut<inspector::InspectorHost>,
+    mut store: ResMut<crate::dataset::Dataset>,
+    mut initialized: Local<bool>,
 ) {
-    if !state.image.gallery.is_empty() {
+    if *initialized {
         return;
     }
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
     };
     let context = ctx.clone();
-    state.image.load_builtin(&context);
-    state.audio.load_builtin();
-    state.language.load_builtin();
-    "已载入三模态内置样例：各自点两张卡片即可比对".clone_into(&mut state.status);
+    *initialized = true;
+
+    // 首次运行把内置样例写进库；有标记就跳过，所以只发生一次。
+    let seed = store.seed_demo();
+    if !seed.errors.is_empty() {
+        state.status = format!(
+            "内置样例播种有 {} 项失败：{}",
+            seed.errors.len(),
+            seed.errors[0]
+        );
+    }
+
+    // 三个模态的样本库都来自数据集，不再各自持有一份内置样例。
+    state.image.sync(&store, &context);
+    state.audio.sync(&store, &context);
+    state.language.sync(&store);
+    // 不写「去点两张卡片」：这条状态在数据集页也会显示，那里没有卡片可点。
+    state.status = format!(
+        "已载入数据集：共 {} 条（训练 {} / 测试 {} / 未分配 {}）",
+        store.total(),
+        store.count_split(crate::dataset::Split::Train),
+        store.count_split(crate::dataset::Split::Test),
+        store.count_split(crate::dataset::Split::Unassigned)
+    );
+
+    // 启动脚本用 `BRAIN_ARK_START` 指定首屏。放在截图分支之前：截图自检才是
+    // 更高优先级的那条路，它要连内容一起摆好。
+    if let Some(route) = start_route() {
+        state.route = route;
+    }
 
     // 截图自检：`BRAIN_ARK_ROUTE` 指定页面，并预选前两项跑一次比对，
     // 这样截出来的不是空面板。空面板看不出结果区与激活条是否塌陷。
@@ -256,9 +299,40 @@ fn bootstrap(
                 // 预热：空表格看不出列宽是否对齐，也看不出耗时条有没有画出来。
                 host.state.warmup(400);
             }
+            "dataset" => {
+                state.route = Route::Dataset;
+                // 预选第一条：详情面板空着就看不出标签输入框、集合按钮排不排得下。
+                state.data.selected = store
+                    .filtered(crate::dataset::Kind::Image, None)
+                    .first()
+                    .map(|entry| entry.id);
+            }
             _ => {}
         }
     }
+}
+
+/// 读取启动脚本指定的首屏：`BRAIN_ARK_START=home|image|audio|language|inspector`。
+///
+/// 与截图自检的 `BRAIN_ARK_ROUTE` 分成两个变量，是因为两者目的不同：后者会顺带
+/// 跑一次比对把面板填满，用于核验版式；这里只是把人送到某一页，内容留空，
+/// 剩下的交给用户自己点。
+fn start_route() -> Option<Route> {
+    let value = std::env::var("BRAIN_ARK_START").ok()?;
+    let route = match value.trim().to_ascii_lowercase().as_str() {
+        "home" => Route::Home,
+        "image" => Route::Image,
+        "audio" => Route::Audio,
+        "language" => Route::Language,
+        // `model` 是启动脚本用的别名：命令行里敲 `-m`，读者不必知道内部叫 inspector。
+        "inspector" | "model" => Route::Inspector,
+        other => {
+            // 拼错就明说。静默回落到主界面，用户只会以为脚本没生效。
+            eprintln!("[启动] 未知的首屏 `{other}`，可选 home/image/audio/language/inspector");
+            return None;
+        }
+    };
+    Some(route)
 }
 
 // ---------------------------------------------------------------- 通用组件
@@ -368,6 +442,7 @@ fn dashboard(
     mut contexts: EguiContexts,
     mut state: ResMut<UiState>,
     mut host: NonSendMut<inspector::InspectorHost>,
+    mut store: ResMut<crate::dataset::Dataset>,
 ) {
     let Ok(ctx) = contexts.ctx_mut() else {
         return;
@@ -410,9 +485,12 @@ fn dashboard(
         .show(&mut viewport, |ui| match state.route {
             Route::Home => home_ui(ui, &mut state),
             Route::Image | Route::Audio | Route::Language => {
-                test::module_ui(ui, &mut state, &context);
+                test::module_ui(ui, &mut state, &context, &mut store);
             }
             Route::Inspector => inspector::inspector_ui(ui, &mut host.state),
+            Route::Dataset => {
+                dataset::dataset_ui(ui, &mut store, &mut state.data, &context);
+            }
         });
 }
 
@@ -446,7 +524,7 @@ fn header_ui(ui: &mut Ui, state: &mut UiState) {
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let has_tabs = !matches!(state.route, Route::Home | Route::Inspector);
+            let has_tabs = !matches!(state.route, Route::Home | Route::Inspector | Route::Dataset);
             if has_tabs {
                 for tab in [Tab::Learn, Tab::Test] {
                     let active = state.tab == tab;
@@ -501,7 +579,7 @@ fn home_ui(ui: &mut Ui, state: &mut UiState) {
     ui.label(
         RichText::new(
             "人脑的能力不止于识别面孔。三个模态各自独立进入，每个模态下分「测试」与「学习」两个子界面；\
-             「模型」不是第四种能力，而是把网络内部摊开来看。",
+             「模型」不是第四种能力，而是把网络内部摊开来看；「数据」也不是能力，那里管的是训练集与测试集本身。",
         )
         .size(12.0)
         .color(TEXT_DIM),
@@ -564,20 +642,26 @@ fn home_card(ui: &mut Ui, state: &mut UiState, route: Route) {
     // 所以左下角那行不写「内置样例 N 项」，写它到底能看到什么。
     let (info, description) = match route {
         Route::Image => (
-            format!("内置样例 {} 项", state.image.gallery.len()),
+            format!("数据集 {} 项", state.image.gallery.len()),
             "颞叶面孔斑块：判断两张照片是否同一个人。",
         ),
         Route::Audio => (
-            format!("内置样例 {} 项", state.audio.clips.len()),
+            format!("数据集 {} 项", state.audio.clips.len()),
             "听觉皮层 A1/A2：判断两段语音是否同一说话人。",
         ),
         Route::Language => (
-            format!("内置样例 {} 项", state.language.words.len()),
+            format!("数据集 {} 项", state.language.words.len()),
             "韦尼克—布洛卡通路：判断两个词是否近义。",
         ),
         Route::Inspector => (
             "8 个仿真系统 · 逐 tick 采样".to_owned(),
             "ECS 内部：每个实体的组件、权重与膜电位，每个系统的耗时与遍历量。",
+        ),
+        // 数据页目前不在主界面的卡片里：它是资产管理入口，不是一种模态。
+        // 分支留着是为了让新增页面时 match 不必再改一次。
+        Route::Dataset => (
+            "训练集 · 测试集 · 未分配".to_owned(),
+            "数据资产：本地文件入库、分类归置、随时核对文件落在哪。",
         ),
         Route::Home => (String::new(), ""),
     };
@@ -599,7 +683,7 @@ fn home_card(ui: &mut Ui, state: &mut UiState, route: Route) {
             .language
             .result
             .map(|result| format!("最近：{:.1}%", result.fused_similarity * 100.0)),
-        Route::Inspector | Route::Home => None,
+        Route::Inspector | Route::Home | Route::Dataset => None,
     };
     let has_last = last.is_some();
     ui.label(

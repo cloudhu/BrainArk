@@ -32,12 +32,7 @@ use crate::inspector::{
     EntityDetail, Filter, Inspector, NeuronRow, PROBE_SYSTEMS, RegionGroup, SIM_SYSTEMS,
     SYSTEM_ROLES, SortBy, TickSample, WORK_UNITS,
 };
-
-/// 深色面板上的正文颜色。
-///
-/// `INK` 是「亮底上的深色字」，用在深色面板里几乎看不见——这里必须另立一个常量，
-/// 而不是复用 `INK`：两者的语义相反，混用是肉眼可见的错误。
-const TEXT: Color32 = Color32::from_rgb(226, 232, 242);
+use crate::ui::TEXT;
 
 /// 顶部调度链面板高度。
 const SYSTEMS_HEIGHT: f32 = 252.0;
@@ -728,9 +723,13 @@ fn detail_panel(ui: &mut Ui, detail: Option<&EntityDetail>) {
                 for synapse in &detail.top_synapses {
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("#{:<4}", synapse.target_index))
-                                .size(10.5)
-                                .color(TEXT_DIM),
+                            RichText::new(match synapse.remote {
+                                // 跨片目标在本进程里没有实体索引，写编号比写「#0」诚实。
+                                Some(id) => format!("远端·{}", id.0),
+                                None => format!("#{:<4}", synapse.target_index),
+                            })
+                            .size(10.5)
+                            .color(TEXT_DIM),
                         );
                         ui.label(
                             RichText::new(format!("{:+.3}", synapse.weight))

@@ -480,8 +480,10 @@ impl Default for Filter {
 /// 一条出站突触的可读视图。
 #[derive(Clone, Copy)]
 pub struct SynapseView {
-    /// 突触后实体的索引。
+    /// 突触后实体的索引；跨分片目标没有本地实体，此值为 0。
     pub target_index: u32,
+    /// 跨分片目标的全局编号；本分片内的突触为 `None`。
+    pub remote: Option<brain_ark_core::NeuronId>,
     /// 权重。
     pub weight: f32,
     /// 传导延迟（s）。
@@ -822,7 +824,14 @@ impl Inspector {
                 };
                 transmitters[index] += 1;
                 views.push(SynapseView {
-                    target_index: synapse.target.index().index(),
+                    target_index: synapse
+                        .target
+                        .local()
+                        .map_or(0, |entity| entity.index().index()),
+                    remote: match synapse.target {
+                        brain_ark_core::Target::Remote(id) => Some(id),
+                        brain_ark_core::Target::Local(_) => None,
+                    },
                     weight: synapse.weight,
                     delay: synapse.delay,
                     transmitter: transmitter_label(synapse.transmitter),

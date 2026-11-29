@@ -512,7 +512,7 @@ fn normalize_readout_weights(app: &mut App, sources: &[Entity], readout: &[Entit
             for &source in sources {
                 if let Some(synapses) = world.get::<Synapses>(source) {
                     for synapse in &synapses.outgoing {
-                        if synapse.target == target {
+                        if synapse.target.local() == Some(target) {
                             total += synapse.weight;
                         }
                     }
@@ -526,7 +526,7 @@ fn normalize_readout_weights(app: &mut App, sources: &[Entity], readout: &[Entit
         for &source in sources {
             if let Some(mut synapses) = app.world_mut().get_mut::<Synapses>(source) {
                 for synapse in &mut synapses.outgoing {
-                    if synapse.target == target {
+                    if synapse.target.local() == Some(target) {
                         synapse.weight *= scale;
                     }
                 }
