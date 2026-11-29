@@ -14,6 +14,36 @@ use crate::resources::SimRng;
 /// 每个面孔斑块内 PV 归一化池的细胞数。
 const PV_PER_PATCH: usize = 2;
 
+/// A2 每个频带的神经元数。A2 做整合而非初级的频率分辨，故比 A1 少。
+const A2_PER_BAND: usize = 2;
+
+/// 听觉特征，按低频 → 高频 → 音色 → 节奏排列。
+///
+/// 顺序即 A1 的频率拓扑顺序：三档音高相邻排列，音色与节奏排在其后。
+/// 界面与实验都按这个顺序读激活，因此顺序本身是公开契约。
+pub const AUDITORY_FEATURES: [Feature; 5] = [
+    Feature::PitchLow,
+    Feature::PitchMid,
+    Feature::PitchHigh,
+    Feature::Timbre,
+    Feature::Rhythm,
+];
+
+/// 语言特征，按词形 → 语义 → 句法排列。
+pub const LANGUAGE_FEATURES: [Feature; 3] =
+    [Feature::Lexical, Feature::Semantic, Feature::Syntactic];
+
+/// 丘脑听觉中继 → A1 的权重。
+const AUDITION_FEEDFORWARD: f32 = 0.9;
+/// A1 → A2 的权重。
+const A1_TO_A2: f32 = 1.6;
+/// 丘脑语言中继 → 韦尼克区的权重。
+const LANGUAGE_FEEDFORWARD: f32 = 0.9;
+/// A2 → 韦尼克区：语音唤起词汇。跨特征汇聚，权重低于同构通路。
+const A2_TO_WERNICKE: f32 = 0.35;
+/// 韦尼克区 → 布洛卡区。
+const WERNICKE_TO_BROCA: f32 = 1.6;
+
 /// PV 池接收兴奋输出的权重。
 const PV_POOL_FEEDFORWARD: f32 = 0.9;
 /// PV 池回馈抑制的权重。
@@ -38,6 +68,13 @@ pub struct BrainConfig {
     pub cortical: usize,
     /// 每个面孔斑块的神经元数量。
     pub face_patch: usize,
+    /// 听觉皮层 A1 每个频带的神经元数量；`0` 表示不构建听觉通路。
+    ///
+    /// 设为 0 是为了让只关心视觉的实验（如身份比对）不必为不使用的脑区付出
+    /// 仿真开销——每个实例都要跑数百个 tick，神经元数直接决定耗时。
+    pub auditory: usize,
+    /// 语言区（韦尼克/布洛卡）每个特征通道的神经元数量；`0` 表示不构建语言通路。
+    pub language: usize,
     /// 海马神经元数量。
     pub hippocampus: usize,
     /// 杏仁核神经元数量。
@@ -58,6 +95,8 @@ impl Default for BrainConfig {
             cerebellum: 6,
             cortical: 3,
             face_patch: 4,
+            auditory: 3,
+            language: 3,
             hippocampus: 4,
             amygdala: 3,
             interneurons: true,
@@ -79,6 +118,18 @@ pub struct BrainHandles {
     pub face_patches: HashMap<FacePatchId, Vec<Entity>>,
     /// 各面孔斑块的抑制性中间神经元（PV 在前，SST 在后）。
     pub face_interneurons: HashMap<FacePatchId, Vec<Entity>>,
+    /// 初级听觉皮层神经元，按 [`AUDITORY_FEATURES`] 的频带顺序分组。
+    pub a1: Vec<Entity>,
+    /// A1 的 PV 归一化池。
+    pub a1_interneurons: Vec<Entity>,
+    /// 次级听觉皮层神经元，分组顺序同 A1。
+    pub a2: Vec<Entity>,
+    /// 韦尼克区神经元，按 [`LANGUAGE_FEATURES`] 顺序分组。
+    pub wernicke: Vec<Entity>,
+    /// 布洛卡区神经元，分组顺序同韦尼克区。
+    pub broca: Vec<Entity>,
+    /// 语言区的 PV 归一化池。
+    pub language_interneurons: Vec<Entity>,
     /// 脑干起搏神经元。
     pub brainstem: Vec<Entity>,
     /// 小脑神经元。
@@ -133,6 +184,7 @@ fn spawn_neuron(
 fn spawn_interneuron(
     world: &mut World,
     region: Region,
+    modality: Modality,
     feature: Feature,
     subtype: InterneuronKind,
     at: Spatial,
@@ -144,7 +196,7 @@ fn spawn_interneuron(
     let entity = spawn_neuron(
         world,
         region,
-        Modality::Vision,
+        modality,
         feature,
         Kind::Inhibitory,
         at,
@@ -304,17 +356,32 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
     let mut rng = SimRng::new(config.seed);
     let mut handles = BrainHandles::default();
 
-    let sensory_specs: [(Modality, Feature); 9] = [
+    // 丘脑中继：每个特征一条门控通道。听觉与语言按配置条件加入——只做视觉
+    // 实验的实例不必为未使用的通路付仿真开销。
+    let mut sensory_specs: Vec<(Modality, Feature)> = vec![
         (Modality::Vision, Feature::Edge),
         (Modality::Vision, Feature::Orientation),
         (Modality::Vision, Feature::EyePair),
         (Modality::Vision, Feature::Nose),
         (Modality::Vision, Feature::Mouth),
         (Modality::Vision, Feature::Contour),
-        (Modality::Audition, Feature::Tone),
-        (Modality::Touch, Feature::Pressure),
-        (Modality::Olfaction, Feature::Chemical),
     ];
+    if config.auditory > 0 {
+        sensory_specs.extend(
+            AUDITORY_FEATURES
+                .iter()
+                .map(|feature| (Modality::Audition, *feature)),
+        );
+    }
+    if config.language > 0 {
+        sensory_specs.extend(
+            LANGUAGE_FEATURES
+                .iter()
+                .map(|feature| (Modality::Language, *feature)),
+        );
+    }
+    sensory_specs.push((Modality::Touch, Feature::Pressure));
+    sensory_specs.push((Modality::Olfaction, Feature::Chemical));
     let mut sensory: HashMap<Feature, Entity> = HashMap::new();
     for (index, (modality, feature)) in sensory_specs.iter().enumerate() {
         let entity = spawn_neuron(
@@ -369,6 +436,7 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
             handles.v1_interneurons.push(spawn_interneuron(
                 world,
                 Region::Cortex(CorticalArea::V1),
+                Modality::Vision,
                 Feature::GenericObject,
                 InterneuronKind::Pv,
                 Spatial {
@@ -433,6 +501,7 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
                 cells.push(spawn_interneuron(
                     world,
                     Region::FacePatch(id),
+                    Modality::Vision,
                     Feature::GenericObject,
                     InterneuronKind::Pv,
                     Spatial {
@@ -448,6 +517,7 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
                 cells.push(spawn_interneuron(
                     world,
                     Region::FacePatch(id),
+                    Modality::Vision,
                     feature,
                     InterneuronKind::Sst,
                     Spatial {
@@ -458,6 +528,115 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
                 ));
             }
             handles.face_interneurons.insert(id, cells);
+        }
+    }
+
+    // ---- 听觉通路：丘脑内侧膝状体 → A1（频率拓扑）→ A2（音色/节奏整合）----
+    if config.auditory > 0 {
+        for (band, feature) in AUDITORY_FEATURES.iter().enumerate() {
+            for index in 0..config.auditory {
+                handles.a1.push(spawn_neuron(
+                    world,
+                    Region::Cortex(CorticalArea::A1),
+                    Modality::Audition,
+                    *feature,
+                    Kind::Excitatory,
+                    Spatial {
+                        x: -0.5,
+                        y: 0.1,
+                        z: -0.1 + band as f32 * 0.05 + index as f32 * 0.01,
+                    },
+                    false,
+                ));
+            }
+        }
+        if config.interneurons {
+            // A1 的归一化池：声压整体升降不该改变声纹判断，故先按总活动压缩。
+            for index in 0..PV_PER_PATCH {
+                handles.a1_interneurons.push(spawn_interneuron(
+                    world,
+                    Region::Cortex(CorticalArea::A1),
+                    Modality::Audition,
+                    Feature::Tone,
+                    InterneuronKind::Pv,
+                    Spatial {
+                        x: -0.5,
+                        y: 0.05,
+                        z: -0.1 + index as f32 * 0.06,
+                    },
+                ));
+            }
+        }
+        for (band, feature) in AUDITORY_FEATURES.iter().enumerate() {
+            for index in 0..A2_PER_BAND {
+                handles.a2.push(spawn_neuron(
+                    world,
+                    Region::Cortex(CorticalArea::A2),
+                    Modality::Audition,
+                    *feature,
+                    Kind::Excitatory,
+                    Spatial {
+                        x: -0.3,
+                        y: 0.15,
+                        z: -0.1 + band as f32 * 0.05 + index as f32 * 0.01,
+                    },
+                    false,
+                ));
+            }
+        }
+    }
+
+    // ---- 语言通路：丘脑词形中继 → 韦尼克区（理解）→ 布洛卡区（句法/产出）----
+    if config.language > 0 {
+        for (slot, feature) in LANGUAGE_FEATURES.iter().enumerate() {
+            for index in 0..config.language {
+                handles.wernicke.push(spawn_neuron(
+                    world,
+                    Region::Cortex(CorticalArea::Wernicke),
+                    Modality::Language,
+                    *feature,
+                    Kind::Excitatory,
+                    Spatial {
+                        x: 0.0,
+                        y: 0.35,
+                        z: -0.1 + slot as f32 * 0.05 + index as f32 * 0.01,
+                    },
+                    false,
+                ));
+            }
+        }
+        if config.interneurons {
+            for index in 0..PV_PER_PATCH {
+                handles.language_interneurons.push(spawn_interneuron(
+                    world,
+                    Region::Cortex(CorticalArea::Wernicke),
+                    Modality::Language,
+                    Feature::Semantic,
+                    InterneuronKind::Pv,
+                    Spatial {
+                        x: 0.0,
+                        y: 0.3,
+                        z: -0.1 + index as f32 * 0.06,
+                    },
+                ));
+            }
+        }
+        for (slot, feature) in LANGUAGE_FEATURES.iter().enumerate() {
+            for index in 0..config.language {
+                handles.broca.push(spawn_neuron(
+                    world,
+                    Region::Cortex(CorticalArea::Broca),
+                    Modality::Language,
+                    *feature,
+                    Kind::Excitatory,
+                    Spatial {
+                        x: 0.2,
+                        y: 0.4,
+                        z: -0.1 + slot as f32 * 0.05 + index as f32 * 0.01,
+                    },
+                    false,
+                ));
+            }
         }
     }
 
@@ -697,6 +876,113 @@ pub fn build_brain(world: &mut World, config: &BrainConfig) -> BrainHandles {
                 &mut rng,
             );
         }
+    }
+
+    // ---- 听觉与语言通路的连接 ----
+    if config.auditory > 0 {
+        for feature in AUDITORY_FEATURES {
+            let Some(&source) = sensory.get(&feature) else {
+                continue;
+            };
+            connect_tuned(
+                world,
+                &[source],
+                &handles.a1,
+                AUDITION_FEEDFORWARD,
+                Transmitter::Glutamate,
+                0.001,
+                &mut rng,
+            );
+        }
+        connect_tuned(
+            world,
+            &handles.a1,
+            &handles.a2,
+            A1_TO_A2,
+            Transmitter::Glutamate,
+            0.001,
+            &mut rng,
+        );
+        if config.interneurons {
+            connect(
+                world,
+                &handles.a1,
+                &handles.a1_interneurons,
+                PV_POOL_FEEDFORWARD,
+                Transmitter::Glutamate,
+                0.001,
+                &mut rng,
+            );
+            connect(
+                world,
+                &handles.a1_interneurons,
+                &handles.a1,
+                PV_POOL_FEEDBACK,
+                Transmitter::Gaba,
+                0.001,
+                &mut rng,
+            );
+        }
+    }
+
+    if config.language > 0 {
+        for feature in LANGUAGE_FEATURES {
+            let Some(&source) = sensory.get(&feature) else {
+                continue;
+            };
+            connect_tuned(
+                world,
+                &[source],
+                &handles.wernicke,
+                LANGUAGE_FEEDFORWARD,
+                Transmitter::Glutamate,
+                0.001,
+                &mut rng,
+            );
+        }
+        connect_tuned(
+            world,
+            &handles.wernicke,
+            &handles.broca,
+            WERNICKE_TO_BROCA,
+            Transmitter::Glutamate,
+            0.002,
+            &mut rng,
+        );
+        if config.interneurons {
+            connect(
+                world,
+                &handles.wernicke,
+                &handles.language_interneurons,
+                PV_POOL_FEEDFORWARD,
+                Transmitter::Glutamate,
+                0.001,
+                &mut rng,
+            );
+            connect(
+                world,
+                &handles.language_interneurons,
+                &handles.wernicke,
+                PV_POOL_FEEDBACK,
+                Transmitter::Gaba,
+                0.001,
+                &mut rng,
+            );
+        }
+    }
+
+    // 语音唤起词汇：A2 的音色与节奏输出汇聚到韦尼克区。
+    // 这是跨特征映射（声学 → 语义），故用全连接而非按调谐配对。
+    if config.auditory > 0 && config.language > 0 {
+        connect(
+            world,
+            &handles.a2,
+            &handles.wernicke,
+            A2_TO_WERNICKE,
+            Transmitter::Glutamate,
+            0.002,
+            &mut rng,
+        );
     }
 
     handles

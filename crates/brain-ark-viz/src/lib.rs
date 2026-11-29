@@ -1,7 +1,17 @@
-//! 脑舟可视化界面与身份比对逻辑。
+//! 脑舟可视化界面与多模态能力逻辑。
 //!
-//! `face` 模块可独立用于无头测试，`samples` 提供内置演示刺激；
-//! `main.rs` 提供 Bevy + egui 桌面界面。
+//! - `face`：视觉身份（面孔斑块）判定
+//! - `voice`：听觉声纹（说话人）判定
+//! - `lexicon`：语言语义（近义）判定
+//! - `train`：多 epoch 的 STDP 训练驱动与学习曲线
+//! - `sim`：三个模态共用的仿真实例构建与驱动
+//!
+//! 各模态模块均可独立用于无头测试；`ui` 与 `main.rs` 提供 Bevy + egui 桌面界面。
 
 pub mod face;
+pub mod lexicon;
 pub mod samples;
+pub mod sim;
+pub mod train;
+pub mod ui;
+pub mod voice;

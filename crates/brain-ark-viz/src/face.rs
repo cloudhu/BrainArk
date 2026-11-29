@@ -7,12 +7,13 @@ use std::path::Path;
 
 use bevy::app::App;
 use bevy::ecs::entity::Entity;
-use brain_ark_core::{
-    Activity, BrainClock, BrainConfig, BrainHandles, BrainPlugin, BrainSchedule, Drive,
-    FacePatchId, Feature, Membrane, Metrics, Modality, Neurochemicals, Region, SimConfig,
-    SpikeQueue, Stimulus, StimulusQueue, build_brain, observe,
-};
+use brain_ark_core::{BrainConfig, BrainHandles, FacePatchId, Feature, Modality, Region, observe};
 use image::{GenericImageView, ImageBuffer, Luma};
+
+use crate::sim::{
+    PRESENT_TICKS, embedding_since, mean_abs_distance, new_brain, normalize, present_channels,
+    reset_fast_state, similarity_from_distance, snapshot_counts, total_spikes,
+};
 
 /// 用于驱动仿真通道的视觉特征。
 pub const CHANNEL_FEATURES: [Feature; 7] = [
@@ -45,9 +46,6 @@ const EMBEDDING_SCALE: f32 = 2.5;
 
 /// 图像特征 L1 距离的尺度：距离等于该值时相似度为 0.5。
 const IMAGE_SCALE: f32 = 0.012;
-
-/// 每个刺激块的呈现时长（tick）。
-const PRESENT_TICKS: u64 = 400;
 
 /// 从图像直接提取的确定性特征。
 #[derive(Debug, Clone)]
@@ -91,28 +89,6 @@ pub struct Comparison {
     pub fused_similarity: f32,
     /// 判定结论。
     pub verdict: Verdict,
-}
-
-fn normalize(vector: &mut [f32]) {
-    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
-    if norm > f32::EPSILON {
-        for value in vector.iter_mut() {
-            *value /= norm;
-        }
-    }
-}
-
-/// 平均绝对距离。
-fn mean_abs_distance(a: &[f32], b: &[f32]) -> f32 {
-    if a.len() != b.len() || a.is_empty() {
-        return f32::MAX;
-    }
-    a.iter().zip(b).map(|(x, y)| (x - y).abs()).sum::<f32>() / a.len() as f32
-}
-
-/// 把距离映射到 `0..=1` 的相似度，`d = 0` 时为 1。
-fn similarity_from_distance(distance: f32, scale: f32) -> f32 {
-    1.0 / (1.0 + distance / scale)
 }
 
 fn sobel_bins(image: &ImageBuffer<Luma<u8>, Vec<u8>>) -> [f32; 8] {
@@ -362,124 +338,48 @@ pub fn extract_features(path: &Path) -> Result<FaceFeatures, String> {
 
 /// 构建一个用于身份比对的仿真实例。
 fn build_instance(seed: u64, interneurons: bool) -> (App, BrainHandles) {
-    let mut app = App::new();
-    app.add_plugins(BrainPlugin);
-    let config = BrainConfig {
+    new_brain(BrainConfig {
         seed,
         face_patch: 6,
         cortical: 4,
         interneurons,
+        // 只要视觉通路：听觉与语言区不参与身份比对，建出来只会拖慢每个实例，
+        // 并让「新增脑区是否悄悄改变了旧阈值」这件事变得难以排除。
+        auditory: 0,
+        language: 0,
         ..BrainConfig::default()
-    };
-    let handles = build_brain(app.world_mut(), &config);
-    (app, handles)
-}
-
-/// 把图像通道强度推入刺激队列。
-fn push_stimuli(app: &mut App, features: &FaceFeatures) {
-    for (feature, strength) in CHANNEL_FEATURES.iter().zip(features.channels) {
-        if strength > 0.05 {
-            app.world_mut()
-                .resource_mut::<StimulusQueue>()
-                .pending
-                .push(Stimulus {
-                    modality: Modality::Vision,
-                    features: vec![*feature],
-                    intensity: strength,
-                });
-        }
-    }
-}
-
-/// 复位快速状态（膜电位、活动史、驱动、递质），保留突触权重。
-///
-/// 若不复位，第二次呈现总是发生在第一次之后的网络状态里，序效应会压过
-/// 图像差异，同一个人也会被判成不同人。
-fn reset_fast_state(app: &mut App) {
-    {
-        let mut query = app
-            .world_mut()
-            .query::<(&mut Membrane, &mut Activity, &mut Drive)>();
-        for (mut membrane, mut activity, mut drive) in query.iter_mut(app.world_mut()) {
-            membrane.potential = membrane.resting;
-            membrane.refractory_left = 0.0;
-            activity.recent_spikes.clear();
-            activity.trace = 0.0;
-            activity.spike_count = 0;
-            activity.first_spike_time = None;
-            drive.current = 0.0;
-            drive.until = 0.0;
-        }
-    }
-    app.world_mut().resource_mut::<SpikeQueue>().pending.clear();
-    app.world_mut()
-        .resource_mut::<StimulusQueue>()
-        .pending
-        .clear();
-    *app.world_mut().resource_mut::<Neurochemicals>() = Neurochemicals::default();
+    })
 }
 
 /// 在当前实例上呈现一个刺激，返回这一段呈现产生的发放模式。
 fn present(app: &mut App, handles: &BrainHandles, features: &FaceFeatures) -> FaceSignature {
     reset_fast_state(app);
-    let before_total = app.world().resource::<Metrics>().total_spikes;
-    let start_tick = app.world().resource::<BrainClock>().tick;
-    let mut tracked: Vec<(FacePatchId, Entity, u64)> = Vec::new();
-    {
-        let world = app.world();
-        for id in FacePatchId::all() {
-            for entity in &handles.face_patches[&id] {
-                let count = world
-                    .get::<Activity>(*entity)
-                    .map_or(0, |activity| activity.spike_count);
-                tracked.push((id, *entity, count));
-            }
-        }
-    }
+    let before_total = total_spikes(app);
+    let start_tick = crate::sim::current_tick(app);
 
-    for tick in 0..PRESENT_TICKS {
-        if tick % 5 == 0 {
-            push_stimuli(app, features);
-        }
-        app.world_mut().run_schedule(BrainSchedule);
-    }
+    let entities: Vec<Entity> = FacePatchId::all()
+        .iter()
+        .flat_map(|id| handles.face_patches[id].iter().copied())
+        .collect();
+    let baseline = snapshot_counts(app, &entities);
+    let channels: Vec<(Feature, f32)> = CHANNEL_FEATURES
+        .iter()
+        .copied()
+        .zip(features.channels)
+        .collect();
+
+    present_channels(app, Modality::Vision, &channels, PRESENT_TICKS);
 
     let patch_traces =
         FacePatchId::all().map(|id| observe::region_trace(app.world_mut(), Region::FacePatch(id)));
-
-    let mut embedding = Vec::with_capacity(tracked.len() * 2);
-    let dt = app.world().resource::<SimConfig>().dt;
-    {
-        let world = app.world();
-        // 发放数：反映稳态率；首次发放潜伏期：强度的连续函数，量化噪声远小于计数。
-        for (_, entity, before) in &tracked {
-            let after = world
-                .get::<Activity>(*entity)
-                .map_or(*before, |activity| activity.spike_count);
-            embedding.push((after.saturating_sub(*before)) as f32);
-        }
-        for (_, entity, before) in &tracked {
-            let latency = world
-                .get::<Activity>(*entity)
-                .filter(|activity| activity.spike_count > *before)
-                .and_then(|activity| activity.first_spike_time)
-                .map_or(PRESENT_TICKS as f32 / 10.0, |time| {
-                    (time / dt - start_tick as f32) / 10.0
-                });
-            embedding.push(latency);
-        }
-    }
-    let total_spikes = app
-        .world()
-        .resource::<Metrics>()
-        .total_spikes
-        .saturating_sub(before_total);
+    let embedding = embedding_since(app, &entities, &baseline, start_tick, PRESENT_TICKS);
+    let total = total_spikes(app).saturating_sub(before_total);
 
     FaceSignature {
         features: features.vector.clone(),
         embedding,
         patch_traces,
-        total_spikes,
+        total_spikes: total,
     }
 }
 

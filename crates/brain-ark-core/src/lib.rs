@@ -12,7 +12,7 @@ pub mod systems;
 use bevy_app::{App, Plugin};
 use bevy_ecs::schedule::{IntoScheduleConfigs, Schedule, ScheduleLabel};
 
-pub use brain::{BrainConfig, BrainHandles, build_brain};
+pub use brain::{AUDITORY_FEATURES, BrainConfig, BrainHandles, LANGUAGE_FEATURES, build_brain};
 pub use components::{
     Activity, CorticalArea, Destroyed, Drive, FacePatchId, Feature, FeatureTuning, Glial,
     InterneuronKind, Kind, Membrane, Modality, Neuron, Pacemaker, Plasticity, PlasticityRule,
