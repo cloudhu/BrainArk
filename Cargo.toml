@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/brain-ark-core",
     "crates/brain-ark-net",
+    "crates/brain-ark-chain",
     "crates/brain-ark-cli",
     "crates/brain-ark-viz",
 ]
@@ -25,6 +26,10 @@ rfd = "0.18.0"
 # 数据集索引的落盘格式。版本与 Cargo.lock 里已有的保持一致，不额外拉新包。
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# 算力账本：签名与哈希。blake3 与 getrandom 已在依赖树中，此处只是把它提为直接依赖。
+blake3 = "1.8.8"
+ed25519-dalek = "3.0.0"
+getrandom = "0.4.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

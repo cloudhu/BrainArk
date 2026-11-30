@@ -55,6 +55,7 @@ relay population to 16,000 raised that to **40 patterns** at the same total scal
 | Capacity scaling | 138 neurons by default, up to the ~90k range |
 | Model inspector | Per-tick scheduling cost, entity table, component snapshots |
 | Dataset library | Local upload and indexing for train/test sets |
+| Compute ledger | Account signatures, work receipts, block hash chain, optimistic sampling; **no consensus or networking** |
 
 ---
 
@@ -66,12 +67,15 @@ relay population to 16,000 raised that to **40 patterns** at the same total scal
 |---|---|---|
 | `brain-ark-core` | Simulation kernel: components, systems, network construction, observation. No UI, no networking | — |
 | `brain-ark-net` | Inter-process layer: coordinator, shard, protocol, spike serialisation | core |
+| `brain-ark-chain` | Compute ledger: accounts and signatures, work receipts, blocks and sampling-based verification | — |
 | `brain-ark-cli` | Headless experiment runner: inject stimuli, advance the simulation, export raster CSVs | core, net |
 | `brain-ark-viz` | Bevy + egui desktop UI and the decision logic for the three modalities | core |
 
-Dependencies are strictly one-directional: the kernel knows nothing about networking or UI.
-`viz` and `net` do not depend on each other — both are usable standalone, which is deliberate,
-because they serve two different kinds of experiment.
+Dependencies are strictly one-directional: the kernel knows nothing about networking, and
+nothing about the ledger. `chain` deliberately does not depend on `core` — the metering layer
+is the only seam, translating one simulation run into one verifiable receipt, so the ledger
+stays independently testable. `viz` and `net` do not depend on each other; both are usable
+standalone, which is deliberate, because they serve two different kinds of experiment.
 
 ### What happens in one tick
 
@@ -282,6 +286,14 @@ Beyond that lie larger questions: turning neuromodulation from four global scala
 distributed diffuse projections, structural plasticity (spine growth and pruning), and
 multi-region oscillations with phase coupling.
 
+**A parallel track: the compute ledger.** Design in
+[`docs/design/token-economy.md`](docs/design/token-economy.md). Accounts, work receipts, the
+ledger and sampling-based verification are implemented and tested (46 cases), but **consensus and
+networking are not** — that part only becomes meaningful once there is a real multi-party
+deployment. The document also states the feasibility split of the three requirements: metering
+compute is doable, "the superbrain creates wealth and buys tokens back" is an economic
+assumption, and sharing one tick clock across the public internet is physically impossible.
+
 ### Known limitations
 
 Listed honestly, so that newcomers do not treat them as bugs and hit the same wall repeatedly:
@@ -296,6 +308,7 @@ Listed honestly, so that newcomers do not treat them as bugs and hit the same wa
 | Neuromodulation is 4 global scalars | `serotonin` participates in no computation | Cannot gate "should this synapse learn right now" |
 | `eligibility` is a constant 1.0 | Field present, mechanism empty | Three-factor plasticity is not in effect |
 | Distribution is slower than standalone | 2 shards 0.60 vs 0.41 ms/tick | Gains only at scales a single process cannot hold |
+| Ledger has no consensus or networking | Single writer, receipts submitted offline | Single-host or intranet pilots only; not ready for multi-party deployment |
 
 ### Version
 
