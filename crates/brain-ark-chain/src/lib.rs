@@ -20,12 +20,15 @@ pub mod meter;
 pub mod tx;
 pub mod verify;
 
-pub use account::{Account, AccountId, verify, verify_as};
+pub use account::{Account, AccountId, SECRET_KEY_LEN, verify, verify_as};
 pub use block::{Block, BlockHeader, merkle_root};
 pub use emission::{emitted_until, epoch_reward, supply_ceiling};
-pub use encode::Encode;
+pub use encode::{Decode, Decoder, Encode, from_hex, to_hex};
 pub use error::ChainError;
 pub use ledger::{AccountState, Ledger};
-pub use meter::{ComputeReceipt, WorkOrder, result_hash};
+pub use meter::{
+    Aggregate, ComputeReceipt, MAX_SHARDS, NEURON_TICKS_PER_UNIT, ResultHasher, Share, WorkOrder,
+    aggregate, result_hash,
+};
 pub use tx::{Transaction, TxBody};
 pub use verify::{AuditPolicy, Verdict, judge};

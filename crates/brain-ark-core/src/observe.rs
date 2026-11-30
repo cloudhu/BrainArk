@@ -95,3 +95,28 @@ pub fn pattern_diversity(world: &mut World, region: &Region) -> (usize, usize, u
     }
     (seen.len(), active, silent)
 }
+
+/// 本 tick 发放的全部神经元编号，按编号升序。
+///
+/// 「同一 tick」按**位**比较（`to_bits`）而不是 `==`：发放时刻由 `BrainClock::time`
+/// 原样写回，要求逐位相同；用浮点相等会在 `-0.0` 与 `0.0` 这类情形上给出不同答案，
+/// 而这两者的位模式不同、含义上却是同一时刻。分布式层判定 `Firing` 用的是同一套
+/// 比较，两处若不一致，同一次运行会算出两个不同的结果哈希。
+///
+/// 排序是为了让调用方能把它直接喂进哈希：ECS 查询的遍历顺序由原型布局决定，
+/// 不是编号序，直接使用会让同一次计算在不同进程上得到不同的哈希。
+pub fn fired_now(world: &mut World) -> Vec<u64> {
+    let time = world.resource::<crate::resources::BrainClock>().time;
+    let mut query = world.query::<(&crate::components::NeuronId, &Activity)>();
+    let mut ids: Vec<u64> = query
+        .iter(world)
+        .filter(|(_, activity)| {
+            activity
+                .last_spike()
+                .is_some_and(|fired| fired.to_bits() == time.to_bits())
+        })
+        .map(|(id, _)| id.0)
+        .collect();
+    ids.sort_unstable();
+    ids
+}

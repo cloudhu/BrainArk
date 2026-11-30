@@ -9,6 +9,9 @@ publish.workspace = true
 
 [dependencies]
 brain-ark-core = { path = "../brain-ark-core" }
+# 结果哈希的定义必须与账本逐字一致：分片算出的哈希要能被验证方用同一函数复算，
+# 否则「同一份工作」会有两个身份。放两处实现是这类 bug 最典型的来源。
+brain-ark-chain = { path = "../brain-ark-chain" }
 bevy_app.workspace = true
 bevy_ecs.workspace = true
 

@@ -1,9 +1,14 @@
 //! 无头实验运行器：注入刺激、推进仿真、输出指标与脉冲栅格 CSV。
 
+mod wallet;
+
 use std::{env, fs, path::PathBuf};
 
 use bevy_app::App;
 use bevy_ecs::prelude::*;
+use brain_ark_chain::{
+    Account, ComputeReceipt, Encode, ResultHasher, Share, WorkOrder, aggregate, from_hex, to_hex,
+};
 use brain_ark_core::{
     BrainClock, BrainConfig, BrainPlugin, BrainSchedule, CorticalArea, FacePatchId, Feature,
     IdRegistry, Metrics, Modality, NeuronId, Region, ShardMap, Stimulus, StimulusQueue, Synapses,
@@ -25,6 +30,8 @@ struct Args {
     fanin: usize,
     /// 感觉通道宽度；0 表示跟随 `--scale`（消融时填 1）。
     sensory: usize,
+    /// 账户密钥文件；给出时才会签发算力凭证。
+    account: Option<PathBuf>,
     out: PathBuf,
 }
 
@@ -49,6 +56,7 @@ impl Default for Args {
             fanout: 0,
             fanin: 0,
             sensory: 0,
+            account: None,
             out: PathBuf::from("output/raster.csv"),
         }
     }
@@ -108,6 +116,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--out" => args.out = PathBuf::from(value),
+            "--account" => args.account = Some(PathBuf::from(value)),
             other => return Err(format!("未知参数: {other}")),
         }
     }
@@ -190,6 +199,7 @@ fn main() -> Result<(), String> {
     match argv.first().map(String::as_str) {
         Some("coordinator") => run_coordinator(&argv[1..]),
         Some("shard") => run_shard(&argv[1..]),
+        Some("receipts") => run_receipts(&argv[1..]),
         Some("help" | "-h" | "--help") => {
             print_help();
             Ok(())
@@ -205,8 +215,9 @@ fn print_help() {
     );
     println!("  协调器：brain-ark-cli coordinator --listen 127.0.0.1:7100 --shards N --ticks N");
     println!(
-        "  分片：  brain-ark-cli shard --connect 127.0.0.1:7100 --index 0 --shards N --ticks N [--scale K]"
+        "  分片：  brain-ark-cli shard --connect 127.0.0.1:7100 --index 0 --shards N --ticks N [--scale K] [--account 路径]"
     );
+    println!("  合计：  brain-ark-cli receipts <凭证文件>...");
     println!();
     println!("分片模式下，刺激由各分片按同一份计划各自注入，只有持有对应感觉神经元的分片会响应。");
     println!("--scale K 把各脑区数量同时放大 K 倍，用于容量测试；各分片必须一致，协调器会核对。");
@@ -224,6 +235,13 @@ fn print_help() {
          \x20          只加皮层、不加宽入口——此时规模放大十倍，V1 仍只有两种活动模式。"
     );
     println!("--balance 按神经元数均衡分区（默认按脑区个数连续切，负载可能差数倍）。");
+    println!(
+        "--account 路径 用该密钥文件签算力凭证（文件不存在则新建；给目录则各分片用\n\
+         \x20          目录下的 shard-N.key）。凭证按 neuron-ticks 计酬，不按墙钟——\n\
+         \x20          墙钟能被 sleep 注水，而神经元数×tick 数由配置锁定。分片各自签自己\n\
+         \x20          那份并写入 output/shard-N.receipt，用 receipts 合计。\n\
+         \x20          环境变量 BRAIN_ARK_ACCOUNT 等价于总是带这个参数，供 dist.bat 使用。"
+    );
 }
 
 /// 命令行参数对。
@@ -345,6 +363,10 @@ fn run_coordinator(args: &[String]) -> Result<(), String> {
         summary.elapsed.as_secs_f64(),
         per_tick
     );
+    // 全网结果哈希：各分片自报的哈希已逐片复核过，这个值是它们的合并序列。
+    // 它不参与计酬（钱按各自的份额算），但它是「这一轮到底算了什么」的指纹，
+    // 换台机器重跑同一配置应当得到同一个值。
+    println!("result_hash={}", to_hex(&summary.result_hash));
     Ok(())
 }
 
@@ -361,6 +383,19 @@ fn run_shard(args: &[String]) -> Result<(), String> {
     let stimulus = flags.stimulus()?;
     let config = flags.config()?;
     let out = PathBuf::from(flags.get("--out").unwrap_or("output/shard.csv"));
+    // 凭证默认落在分片各自的文件里：一个进程一份，凑巧同机多开也不会互相覆盖。
+    let receipt_path = PathBuf::from(
+        flags
+            .get("--receipt")
+            .map_or_else(|| format!("output/shard-{index}.receipt"), str::to_owned),
+    );
+    let account = match account_path(
+        flags.get("--account").map(std::path::Path::new),
+        &format!("shard-{index}.key"),
+    ) {
+        Some(path) => Some(wallet::load_or_create(&path)?),
+        None => None,
+    };
 
     if index >= shards {
         return Err(format!("--index {index} 超出 --shards {shards}"));
@@ -402,6 +437,35 @@ fn run_shard(args: &[String]) -> Result<(), String> {
         summary.elapsed.as_secs_f64()
     );
     println!("raster_written={}", out.display());
+
+    let neurons = u32::try_from(neurons).map_err(|_| "神经元数超出 u32".to_owned())?;
+    if let Some(account) = &account {
+        let receipt = sign_run(
+            account,
+            &config,
+            Metered {
+                ticks: summary.ticks,
+                neurons,
+                result_hash: summary.result_hash,
+                spikes: summary.spikes,
+                delivered: summary.delivered,
+                compute_ms: summary.compute.as_millis() as u64,
+                share: Some(
+                    Share::new(index as u32, shards as u32)
+                        .map_err(|error| format!("份额非法：{error}"))?,
+                ),
+            },
+        )?;
+        if let Some(parent) = receipt_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("创建 {} 失败：{error}", parent.display()))?;
+        }
+        fs::write(&receipt_path, to_hex(&receipt.encode()))
+            .map_err(|error| format!("写入 {} 失败：{error}", receipt_path.display()))?;
+        println!("receipt_written={}", receipt_path.display());
+    }
     Ok(())
 }
 
@@ -423,8 +487,139 @@ fn count_synapses(world: &mut World) -> (usize, usize) {
     (local, remote)
 }
 
+/// 账户清单的环境变量。
+///
+/// 与 `BRAIN_ARK_START` 同一套路：`dist.bat` 没法给每个分片传不同的令牌，而环境
+/// 变量能被它拉起的每个窗口继承。给目录时各分片各用一份密钥，同机四片不会挤在
+/// 同一个地址上。
+const ACCOUNT_ENV: &str = "BRAIN_ARK_ACCOUNT";
+
+/// 解析账户路径：命令行优先于环境变量；目录则按角色取文件名。
+///
+/// 返回值是 `None` 表示不签凭证——这是默认行为，因为大多数跑法只是测耗时，
+/// 而建密钥文件是有副作用的。
+fn account_path(explicit: Option<&std::path::Path>, fallback_name: &str) -> Option<PathBuf> {
+    let path = match explicit {
+        Some(path) => path.to_path_buf(),
+        None => PathBuf::from(env::var(ACCOUNT_ENV).ok()?),
+    };
+    if path.is_dir() {
+        Some(path.join(fallback_name))
+    } else {
+        Some(path)
+    }
+}
+
+/// 一次运行里与计酬有关的量。
+///
+/// 单独抽出来是为了让「哪个数进入凭证」只有一处决定。若两个入口（单机、分片）
+/// 各自拼一次 `WorkOrder`，迟早会有一个把整脑神经元数写进分片凭证——四片各报
+/// 一次整脑，等于把同一个脑卖了四遍。
+struct Metered {
+    ticks: u64,
+    neurons: u32,
+    result_hash: [u8; 32],
+    spikes: u64,
+    delivered: u64,
+    compute_ms: u64,
+    share: Option<Share>,
+}
+
+/// 把一次运行签成算力凭证，并把可复核的量打印出来。
+///
+/// 打印 `receipt_hash` 与整条凭证的十六进制，是为了让凭证能离开这台机器：别的进程
+/// 可以用 `receipts` 子命令把它读回来、验签、与其余份额合计。
+fn sign_run(
+    account: &Account,
+    config: &BrainConfig,
+    run: Metered,
+) -> Result<ComputeReceipt, String> {
+    let order = WorkOrder {
+        config_digest: config.digest(),
+        tick_start: 0,
+        tick_end: run.ticks,
+        neuron_total: run.neurons,
+        share: run.share,
+    };
+    order
+        .validate()
+        .map_err(|error| format!("工作区间非法，拒绝签发凭证：{error}"))?;
+    let neuron_ticks = order
+        .neuron_ticks()
+        .map_err(|error| format!("工作量计算失败：{error}"))?;
+    let reward = order
+        .reward_units()
+        .map_err(|error| format!("奖励折算失败：{error}"))?;
+
+    let receipt = ComputeReceipt::sign(
+        account,
+        order,
+        run.result_hash,
+        run.spikes,
+        run.delivered,
+        run.compute_ms,
+    );
+    println!(
+        "worker={} share={} neurons={} ticks={}",
+        receipt.worker,
+        match run.share {
+            Some(share) => format!("{}/{}", share.index, share.of),
+            None => "整脑".to_owned(),
+        },
+        run.neurons,
+        run.ticks
+    );
+    println!("result_hash={}", to_hex(&receipt.result_hash));
+    println!("neuron_ticks={neuron_ticks} reward_units={reward}");
+    println!("receipt_hash={}", to_hex(&receipt.hash()));
+    Ok(receipt)
+}
+
+/// 合计一组凭证，作为 `receipts` 子命令的实现。
+///
+/// 这个入口存在的理由：单份凭证只说明"这一片算了多少"，而"这一轮整脑算了多少"
+/// 必须由各片合起来才算得出来。合计不是简单相加——配置、区间、份额号都要对齐，
+/// 否则八份互不相干的凭证加在一起能虚报出一个看起来很正常的数。
+fn run_receipts(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err("用法：brain-ark-cli receipts <凭证文件>...（每个文件是一行十六进制）".into());
+    }
+    let mut receipts = Vec::with_capacity(args.len());
+    for path in args {
+        let text = fs::read_to_string(path)
+            .map_err(|error| format!("读取 {path} 失败：{error}"))?
+            .trim()
+            .to_owned();
+        let bytes =
+            from_hex(&text).map_err(|error| format!("{path} 不是合法的十六进制：{error}"))?;
+        let receipt = ComputeReceipt::from_bytes(&bytes)
+            .map_err(|error| format!("{path} 无法解析成凭证：{error}"))?;
+        receipt
+            .verify()
+            .map_err(|error| format!("{path} 签名或字段无效：{error}"))?;
+        receipts.push(receipt);
+    }
+
+    let total = aggregate(&receipts).map_err(|error| format!("合计失败：{error}"))?;
+    println!(
+        "shards={} ticks={} neurons={}",
+        total.shares, total.ticks, total.neuron_total
+    );
+    println!("neuron_ticks={}", total.neuron_ticks);
+    println!(
+        "reward_units={} whole_units={}（差额是逐份向下取整截掉的余数）",
+        total.reward_units, total.whole_units
+    );
+    Ok(())
+}
+
 fn run_single() -> Result<(), String> {
     let args = parse_args()?;
+    // 先取账户：密钥文件读不出来就不要开始建网，免得跑完一轮才发现凭证签不了。
+    let account = match account_path(args.account.as_deref(), "node.key") {
+        Some(path) => Some(wallet::load_or_create(&path)?),
+        None => None,
+    };
     let mut app = App::new();
     app.add_plugins(BrainPlugin);
 
@@ -451,6 +646,10 @@ fn run_single() -> Result<(), String> {
     let stimulus = stimulus_for(args.stimulus);
     // 只计调度本身：建网与导出栅格都在这段之外，否则规模一放大，
     // 「每 tick 多久」会被一次性的构建成本稀释成一个好看但无意义的数。
+    //
+    // 逐 tick 记账只在给了 `--account` 时做：多一次全量查询会让既有的耗时基线
+    // 全部失去可比性，而那些基线正是容量实验的依据。
+    let mut hasher = ResultHasher::new();
     let mut compute = std::time::Duration::ZERO;
     for tick in 0..args.ticks {
         if tick % args.interval == 0
@@ -464,6 +663,11 @@ fn run_single() -> Result<(), String> {
         let clock = std::time::Instant::now();
         app.world_mut().run_schedule(BrainSchedule);
         compute += clock.elapsed();
+        if account.is_some() {
+            for id in observe::fired_now(app.world_mut()) {
+                hasher.push(tick, id);
+            }
+        }
     }
 
     let (tick, time, total_spikes, delivered) = {
@@ -520,5 +724,22 @@ fn run_single() -> Result<(), String> {
 
     write_raster(&args.out, &raster)?;
     println!("raster_written={}", args.out.display());
+
+    if let Some(account) = &account {
+        let receipt = sign_run(
+            account,
+            &config,
+            Metered {
+                ticks: tick,
+                neurons: neurons as u32,
+                result_hash: hasher.finish(),
+                spikes: total_spikes,
+                delivered,
+                compute_ms: compute.as_millis() as u64,
+                share: None,
+            },
+        )?;
+        println!("receipt={}", to_hex(&receipt.encode()));
+    }
     Ok(())
 }

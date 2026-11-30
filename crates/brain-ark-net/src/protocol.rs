@@ -19,7 +19,8 @@ use crate::wire::{Reader, Writer};
 ///
 /// 2：`Hello` 增加配置指纹。旧分片连上新协调器会被版本号挡住，
 /// 不会出现「字段错位却解出合理数字」。
-pub const PROTOCOL_VERSION: u16 = 2;
+/// 3：`Finished` 增加结果哈希，由协调器逐片复核。
+pub const PROTOCOL_VERSION: u16 = 3;
 
 /// 线路上的一条脉冲。目标只以全局编号出现。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,6 +106,12 @@ pub enum Message {
         delivered: u64,
         /// 本片神经元数。
         neurons: u32,
+        /// 本片发放序列的规范化哈希。
+        ///
+        /// 协调器每 tick 都收到了这批发放，因此能自己重算一遍再比对——这是**零成本**
+        /// 的核对，不需要重跑仿真。它挡住的是"凭证里的结果与实际跑出来的不符"，
+        /// 挡不住"根本没跑"：后者只有抽查重算才能发现。
+        result_hash: [u8; 32],
     },
     /// 任一端出错，对面据此收尾。
     Abort {
@@ -191,12 +198,14 @@ impl Message {
                 spikes_total,
                 delivered,
                 neurons,
+                result_hash,
             } => {
                 writer.u8(6);
                 writer.u64(*tick);
                 writer.u64(*spikes_total);
                 writer.u64(*delivered);
                 writer.u32(*neurons);
+                writer.bytes(result_hash);
             }
             Self::Abort { reason } => {
                 writer.u8(7);
@@ -243,6 +252,7 @@ impl Message {
                 spikes_total: reader.u64().map_err(str::to_owned)?,
                 delivered: reader.u64().map_err(str::to_owned)?,
                 neurons: reader.u32().map_err(str::to_owned)?,
+                result_hash: read_hash(&mut reader)?,
             },
             7 => Self::Abort {
                 reason: reader.str().map_err(str::to_owned)?.to_owned(),
@@ -267,6 +277,19 @@ fn read_spikes(reader: &mut Reader<'_>) -> Result<Vec<Spike>, String> {
             })
         })
         .map_err(str::to_owned)
+}
+
+/// 读一个 32 字节的哈希。
+///
+/// 线路上的字节串带长度前缀，所以这里必须显式核对长度。不核对的话，一个零长度
+/// 字段会被悄悄补成零哈希——而全零恰好是「什么都没发生」的合法取值，于是一个
+/// 编码错误会伪装成一次干净的空运行。
+fn read_hash(reader: &mut Reader<'_>) -> Result<[u8; 32], String> {
+    reader
+        .bytes()
+        .map_err(str::to_owned)?
+        .try_into()
+        .map_err(|_| "结果哈希的长度不是 32 字节".to_owned())
 }
 
 fn read_firings(reader: &mut Reader<'_>) -> Result<Vec<Firing>, String> {
@@ -338,6 +361,7 @@ mod tests {
                 spikes_total: 12,
                 delivered: 34,
                 neurons: 56,
+                result_hash: [7; 32],
             },
             Message::Abort {
                 reason: "对端超时".to_owned(),

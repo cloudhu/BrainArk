@@ -56,6 +56,7 @@ relay population to 16,000 raised that to **40 patterns** at the same total scal
 | Model inspector | Per-tick scheduling cost, entity table, component snapshots |
 | Dataset library | Local upload and indexing for train/test sets |
 | Compute ledger | Account signatures, work receipts, block hash chain, optimistic sampling; **no consensus or networking** |
+| Metering seam | Shards hash their own spike stream, the coordinator re-checks every shard, each signs a per-share receipt that can be aggregated |
 
 ---
 
@@ -66,15 +67,17 @@ relay population to 16,000 raised that to **40 patterns** at the same total scal
 | Crate | Responsibility | Depends on |
 |---|---|---|
 | `brain-ark-core` | Simulation kernel: components, systems, network construction, observation. No UI, no networking | — |
-| `brain-ark-net` | Inter-process layer: coordinator, shard, protocol, spike serialisation | core |
+| `brain-ark-net` | Inter-process layer: coordinator, shard, protocol, spike serialisation, result hash | core, chain |
 | `brain-ark-chain` | Compute ledger: accounts and signatures, work receipts, blocks and sampling-based verification | — |
-| `brain-ark-cli` | Headless experiment runner: inject stimuli, advance the simulation, export raster CSVs | core, net |
+| `brain-ark-cli` | Headless experiment runner: inject stimuli, advance the simulation, export raster CSVs, sign and aggregate receipts | core, net, chain |
 | `brain-ark-viz` | Bevy + egui desktop UI and the decision logic for the three modalities | core |
 
 Dependencies are strictly one-directional: the kernel knows nothing about networking, and
 nothing about the ledger. `chain` deliberately does not depend on `core` — the metering layer
 is the only seam, translating one simulation run into one verifiable receipt, so the ledger
-stays independently testable. `viz` and `net` do not depend on each other; both are usable
+stays independently testable. `net` in turn depends on `chain` for the definition of the result
+hash: one concept, one implementation — two copies is the shortest path to "the signature does not
+match" as a ghost failure. `viz` and `net` do not depend on each other; both are usable
 standalone, which is deliberate, because they serve two different kinds of experiment.
 
 ### What happens in one tick
@@ -210,6 +213,14 @@ cargo run -p brain-ark-cli --release -- --ticks 50 --stimulus face --scale 1000 
 cargo run -p brain-ark-cli --release -- coordinator --listen 127.0.0.1:7100 --shards 2 --ticks 300
 cargo run -p brain-ark-cli --release -- shard --connect 127.0.0.1:7100 --index 0 --shards 2 --ticks 300
 cargo run -p brain-ark-cli --release -- shard --connect 127.0.0.1:7100 --index 1 --shards 2 --ticks 300
+
+# Sign work receipts: each shard signs with its own key under the given directory
+BRAIN_ARK_ACCOUNT=output/wallets cargo run -p brain-ark-cli --release -- shard \
+    --connect 127.0.0.1:7100 --index 0 --shards 2 --ticks 300
+
+# Aggregate the per-shard receipts (verify each, then check config, interval and share index)
+cargo run -p brain-ark-cli --release -- receipts output/shard-0.receipt output/shard-1.receipt
+```
 ```
 
 ### The three gates every change must pass
@@ -217,7 +228,7 @@ cargo run -p brain-ark-cli --release -- shard --connect 127.0.0.1:7100 --index 1
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace          # 97 tests at present
+cargo test --workspace          # 158 tests at present
 ```
 
 CI is not wired up yet; all three are the contributor's responsibility locally.
@@ -288,8 +299,9 @@ multi-region oscillations with phase coupling.
 
 **A parallel track: the compute ledger.** Design in
 [`docs/design/token-economy.md`](docs/design/token-economy.md). Accounts, work receipts, the
-ledger and sampling-based verification are implemented and tested (46 cases), but **consensus and
-networking are not** — that part only becomes meaningful once there is a real multi-party
+ledger and sampling-based verification are implemented and tested (59 cases), and a finished
+distributed run now produces per-share signed receipts that the coordinator re-checks shard by
+shard. But **consensus and networking are not** — that part only becomes meaningful once there is a real multi-party
 deployment. The document also states the feasibility split of the three requirements: metering
 compute is doable, "the superbrain creates wealth and buys tokens back" is an economic
 assumption, and sharing one tick clock across the public internet is physically impossible.
@@ -309,6 +321,7 @@ Listed honestly, so that newcomers do not treat them as bugs and hit the same wa
 | `eligibility` is a constant 1.0 | Field present, mechanism empty | Three-factor plasticity is not in effect |
 | Distribution is slower than standalone | 2 shards 0.60 vs 0.41 ms/tick | Gains only at scales a single process cannot hold |
 | Ledger has no consensus or networking | Single writer, receipts submitted offline | Single-host or intranet pilots only; not ready for multi-party deployment |
+| A receipt is not proof of work | It only proves the address signed a result | Under-reported shares are caught only by sampled re-execution; without it a receipt is an IOU |
 
 ### Version
 

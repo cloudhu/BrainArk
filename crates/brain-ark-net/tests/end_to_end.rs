@@ -287,3 +287,227 @@ fn duplicate_shard_is_rejected() {
         "重复分片号下仍有分片跑完了整轮：{results:?}"
     );
 }
+
+/// 跑一轮分布式，并让每个分片按自己的 `Summary` 签一份凭证。
+fn meter_run(
+    map: &ShardMap,
+    ticks: u64,
+) -> (brain_ark_net::Summary, Vec<brain_ark_chain::ComputeReceipt>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定端口失败");
+    let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let coordinator_map = map.clone();
+    let coordinator = thread::spawn(move || {
+        serve_on(listener, &coordinator_map, ticks, |_| {}).expect("协调器失败")
+    });
+
+    let mut workers = Vec::new();
+    for shard in 0..map.len() {
+        let addr = addr.clone();
+        let map = map.clone();
+        workers.push(thread::spawn(move || {
+            let config = config();
+            let mut app = App::new();
+            app.add_plugins(BrainPlugin);
+            build_shard(app.world_mut(), &config, &map, shard).expect("分片构建失败");
+            let neurons = app.world().resource::<brain_ark_core::IdRegistry>().len();
+            let client =
+                Shard::connect(&addr, shard as u32, map.len() as u32).expect("连接协调器失败");
+            let summary = client
+                .run(&mut app, ticks, &plan(), &config)
+                .expect("分片运行失败");
+
+            let account = brain_ark_chain::Account::from_seed(&[shard as u8 + 1; 32]);
+            let order = brain_ark_chain::WorkOrder {
+                config_digest: config.digest(),
+                tick_start: 0,
+                tick_end: summary.ticks,
+                neuron_total: u32::try_from(neurons).expect("神经元数超出 u32"),
+                share: Some(
+                    brain_ark_chain::Share::new(shard as u32, map.len() as u32).expect("份额合法"),
+                ),
+            };
+            let receipt = brain_ark_chain::ComputeReceipt::sign(
+                &account,
+                order,
+                summary.result_hash,
+                summary.spikes,
+                summary.delivered,
+                summary.compute.as_millis() as u64,
+            );
+            (receipt, neurons as u64)
+        }));
+    }
+
+    let summary = coordinator.join().expect("协调器线程 panic");
+    let mut receipts = Vec::new();
+    let mut shard_neurons = 0_u64;
+    for worker in workers {
+        let (receipt, neurons) = worker.join().expect("分片线程 panic");
+        shard_neurons += neurons;
+        receipts.push(receipt);
+    }
+    // 凭证里的神经元数必须与本片实际持有的数量一致：多报就等于凭空多算算力。
+    let loads = map.loads(&config());
+    for (index, receipt) in receipts.iter().enumerate() {
+        assert_eq!(
+            u64::from(receipt.order.neuron_total),
+            loads[index] as u64,
+            "分片 {index} 的凭证报了 {} 个神经元，实际持有 {} 个",
+            receipt.order.neuron_total,
+            loads[index]
+        );
+    }
+    assert_eq!(
+        shard_neurons,
+        loads.iter().map(|load| *load as u64).sum::<u64>(),
+        "各片神经元数之和与分区不符"
+    );
+    (summary, receipts)
+}
+
+/// 各分片自签的凭证能被合计成整轮工作量，且全网哈希可复现。
+#[test]
+fn shards_sign_receipts_that_aggregate_to_the_whole_run() {
+    let map = ShardMap::contiguous(2);
+    let ticks = 20;
+    let (first, receipts) = meter_run(&map, ticks);
+
+    for receipt in &receipts {
+        receipt.verify().expect("凭证签名应当有效");
+    }
+    let total = brain_ark_chain::aggregate(&receipts).expect("合计应当成立");
+    assert_eq!(total.shares, 2);
+    assert_eq!(total.ticks, ticks);
+    assert_eq!(total.neuron_ticks, total.neuron_total * ticks);
+    // 逐份向下取整只会截掉余数，切片不会多拿钱。
+    assert!(total.reward_units <= total.whole_units);
+
+    // 同一配置重跑：全网哈希必须逐位相同。这正是「验证方能独立复算」的前提。
+    let (second, _) = meter_run(&map, ticks);
+    assert_eq!(
+        first.result_hash, second.result_hash,
+        "同一配置两次运行的全网结果哈希不同"
+    );
+}
+
+/// 自报的结果哈希与协调器复算的值不符时必须中止。
+///
+/// 协调器本来就要收下每一批发放，重算一遍不额外花时间，也不需要重跑仿真。
+/// 少了这道核对，一片可以跑得敷衍、报得漂亮，而凭证看不出任何异常——毕竟
+/// 凭证里唯一不由配置决定的字段就是结果哈希。
+#[test]
+fn a_lying_result_hash_is_rejected() {
+    use brain_ark_net::transport::{read_message, write_message};
+    use brain_ark_net::{Message, PROTOCOL_VERSION};
+    use std::net::TcpStream;
+
+    let map = ShardMap::contiguous(1);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("绑定端口失败");
+    let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let coordinator_map = map.clone();
+    let coordinator = thread::spawn(move || serve_on(listener, &coordinator_map, 1, |_| {}));
+
+    let fake = thread::spawn(move || {
+        let mut stream = TcpStream::connect(&addr).expect("连接协调器失败");
+        write_message(
+            &mut stream,
+            &Message::Hello {
+                protocol: PROTOCOL_VERSION,
+                shard: 0,
+                shards: 1,
+                neurons: map_len(),
+                config: config().digest(),
+            },
+        )
+        .expect("握手失败");
+        let _ = read_message(&mut stream).expect("读取 Welcome 失败");
+        // 一 tick 什么都不发。
+        write_message(
+            &mut stream,
+            &Message::Tick {
+                tick: 0,
+                spikes: Vec::new(),
+                firings: Vec::new(),
+                spikes_total: 0,
+            },
+        )
+        .expect("上报 tick 失败");
+        let _ = read_message(&mut stream).expect("读取 Reply 失败");
+        let _ = read_message(&mut stream).expect("读取 Done 失败");
+        // 收尾时报一个漂亮的假哈希。
+        let _ = write_message(
+            &mut stream,
+            &Message::Finished {
+                tick: 1,
+                spikes_total: 0,
+                delivered: 0,
+                neurons: map_len(),
+                result_hash: [0x5a; 32],
+            },
+        );
+    });
+
+    let outcome = coordinator.join().expect("协调器线程 panic");
+    fake.join().expect("假分片线程 panic");
+    let message = outcome.expect_err("谎报结果哈希竟然被接受了").to_string();
+    assert!(
+        message.contains("结果哈希"),
+        "拒绝理由没有说清是哈希不符：{message}"
+    );
+}
+
+fn map_len() -> u32 {
+    u32::try_from(
+        ShardMap::contiguous(1)
+            .loads(&config())
+            .iter()
+            .sum::<usize>(),
+    )
+    .expect("神经元数超出 u32")
+}
+
+/// 单机重算一遍得到的结果哈希，必须等于分布式全网哈希。
+///
+/// 这是整个计酬故事的地基：账本无法证明「我真的算了」，但可以要求作弊者面对
+/// 重算。若单机重算与分布式记账得不出同一个指纹，验算这条路根本不存在——
+/// 那时候凭证只是客户端的一句话。
+///
+/// 顺带也堵住一条具体的作弊路径：谎报份额。一片若声称「我一个人跑了整脑」
+/// （`of = 1`，神经元数报成整脑），它签出的哈希是自己那一小片的结果；
+/// 抽查者按它声明的区间重算整脑后对不上，判定失效。
+#[test]
+fn global_hash_matches_a_monolithic_recount() {
+    let map = ShardMap::contiguous(2);
+    let ticks = 20;
+    let (summary, _) = run_distributed(&map, ticks);
+    assert_eq!(
+        summary.result_hash,
+        monolithic_hash(ticks),
+        "分布式全网哈希与单机重算的结果不一致，验算无从下手"
+    );
+}
+
+/// 单机跑一轮，边跑边按规范序累计结果哈希。
+fn monolithic_hash(ticks: u64) -> [u8; 32] {
+    let config = config();
+    let mut app = App::new();
+    app.add_plugins(BrainPlugin);
+    build_brain(app.world_mut(), &config);
+    let stimulus_plan = plan();
+    let mut hasher = brain_ark_chain::ResultHasher::new();
+    for tick in 0..ticks {
+        if tick % stimulus_plan.period == 0
+            && let Some(stimulus) = &stimulus_plan.stimulus
+        {
+            app.world_mut()
+                .resource_mut::<brain_ark_core::StimulusQueue>()
+                .pending
+                .push(stimulus.clone());
+        }
+        app.world_mut().run_schedule(BrainSchedule);
+        for id in brain_ark_core::observe::fired_now(app.world_mut()) {
+            hasher.push(tick, id);
+        }
+    }
+    hasher.finish()
+}

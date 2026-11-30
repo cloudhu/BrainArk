@@ -11,6 +11,7 @@
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+use brain_ark_chain::{ResultHasher, to_hex};
 use brain_ark_core::{NeuronId, ShardMap};
 
 use crate::protocol::{Firing, Message, PROTOCOL_VERSION, Spike};
@@ -43,6 +44,12 @@ pub struct Summary {
     /// 只有分片会用上它；协调器不跑仿真，此值为零。这个数才反映各片真正分到
     /// 多少计算——按脑区分片时它往往极不均衡，而墙钟时间会把不均衡掩盖掉。
     pub compute: Duration,
+    /// 发放序列的规范化哈希。
+    ///
+    /// 分片侧是本片自己的发放子序列，协调器侧是全网合并后的序列。它是算力凭证里
+    /// 唯一无法事后伪造的字段：凭证的其余部分（神经元数、tick 区间）都由配置决定，
+    /// 只有它取决于真的算过什么。
+    pub result_hash: [u8; 32],
 }
 
 /// 启动协调器，等待 `map.len()` 个分片接入并推进 `ticks` 个 tick。
@@ -184,10 +191,18 @@ pub fn serve_on(
     let mut spikes_total = vec![0_u64; shards];
     let mut delivered_total = vec![0_u64; shards];
     let mut cross = 0_u64;
+    // 逐片一份哈希器 + 一份全网哈希器。逐片那份专门用来复核各片自报的结果：
+    // 协调器本来就要收下每一批发放，重算一遍不额外花时间，也不需要重跑仿真。
+    let mut shard_hashers: Vec<ResultHasher> = (0..shards).map(|_| ResultHasher::new()).collect();
+    let mut global = ResultHasher::new();
+    // 每 tick 复用的缓冲。发放数在十万量级，逐 tick 新建两个 Vec 会成为可见开销。
+    let mut shard_ids: Vec<u64> = Vec::new();
+    let mut tick_ids: Vec<u64> = Vec::new();
 
     for tick in 0..ticks {
         let mut spikes: Vec<Spike> = Vec::new();
         let mut firings: Vec<Firing> = Vec::new();
+        tick_ids.clear();
 
         for (index, stream) in streams.iter_mut().enumerate() {
             match read_message(stream)? {
@@ -203,6 +218,13 @@ pub fn serve_on(
                         )));
                     }
                     spikes_total[index] = total;
+                    shard_ids.clear();
+                    shard_ids.extend(fires.iter().map(|firing| firing.id));
+                    shard_ids.sort_unstable();
+                    for &id in &shard_ids {
+                        shard_hashers[index].push(tick, id);
+                    }
+                    tick_ids.extend_from_slice(&shard_ids);
                     spikes.append(&mut batch);
                     firings.append(&mut fires);
                 }
@@ -215,6 +237,13 @@ pub fn serve_on(
                     )));
                 }
             }
+        }
+
+        // 全网序列按编号排序，与各片自己的顺序无关：这才是外部验证方能独立复算的
+        // 规范序——他们拿到的是一份发放列表，不知道自己是怎么切片的。
+        tick_ids.sort_unstable();
+        for &id in &tick_ids {
+            global.push(tick, id);
         }
 
         // 全局规范序。各分片随后按同一序列投递，跨机器的浮点累加顺序因此与单机一致。
@@ -256,8 +285,27 @@ pub fn serve_on(
             Message::Finished {
                 spikes_total: total,
                 delivered,
+                neurons: declared,
+                result_hash,
                 ..
             } => {
+                // 自报哈希与协调器按收到的发放复算的值必须一致。这一步不花额外
+                // 计算——数据早在手上——但它把「凭证里的结果」绑到了「实际发生的事」。
+                // 少了它，一片可以跑得敷衍、报得漂亮，而账本看不出任何异常。
+                let expected = shard_hashers[index].finish();
+                if result_hash != expected {
+                    return Err(NetError::Protocol(format!(
+                        "分片 {index} 自报结果哈希 {} 与协调器复算的 {} 不符",
+                        to_hex(&result_hash),
+                        to_hex(&expected)
+                    )));
+                }
+                if declared != neurons[index] {
+                    return Err(NetError::Protocol(format!(
+                        "分片 {index} 接入时报 {neurons} 个神经元，收尾时报 {declared} 个",
+                        neurons = neurons[index]
+                    )));
+                }
                 spikes_total[index] = total;
                 delivered_total[index] = delivered;
             }
@@ -278,6 +326,7 @@ pub fn serve_on(
         elapsed: started.elapsed(),
         // 协调器不跑仿真，这里没有「计算耗时」可言。
         compute: Duration::ZERO,
+        result_hash: global.finish(),
     })
 }
 

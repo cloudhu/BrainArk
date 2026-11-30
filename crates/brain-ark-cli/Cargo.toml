@@ -10,8 +10,10 @@ publish.workspace = true
 [dependencies]
 brain-ark-core = { path = "../brain-ark-core" }
 brain-ark-net = { path = "../brain-ark-net" }
+brain-ark-chain = { path = "../brain-ark-chain" }
 bevy_ecs.workspace = true
 bevy_app.workspace = true
+getrandom.workspace = true
 
 [lints]
 workspace = true

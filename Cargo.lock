@@ -2252,8 +2252,10 @@ version = "0.1.0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
+ "brain-ark-chain",
  "brain-ark-core",
  "brain-ark-net",
+ "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -2270,6 +2272,7 @@ version = "0.1.0"
 dependencies = [
  "bevy_app",
  "bevy_ecs",
+ "brain-ark-chain",
  "brain-ark-core",
 ]
 

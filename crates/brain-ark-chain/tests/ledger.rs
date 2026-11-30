@@ -20,6 +20,7 @@ fn order() -> WorkOrder {
         tick_start: 0,
         tick_end: 100,
         neuron_total: 20_000,
+        share: None,
     }
 }
 

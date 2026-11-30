@@ -19,6 +19,7 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use bevy_app::App;
+use brain_ark_chain::ResultHasher;
 use brain_ark_core::{
     Activity, BrainClock, BrainConfig, IdRegistry, Metrics, NeuronId, PendingSpike, RemoteActivity,
     ShardHeadSchedule, ShardTailSchedule, SpikeQueue, SpikeRouting, Stimulus, StimulusQueue,
@@ -124,6 +125,7 @@ impl Shard {
         // 「谁先接入谁最久」，与它实际承担的计算量无关。
         let mut compute = Duration::ZERO;
         let mut cross = 0_u64;
+        let mut hasher = ResultHasher::new();
         for tick in 0..ticks {
             if let Some(stimulus) = &plan.stimulus
                 && plan.period > 0
@@ -141,6 +143,7 @@ impl Shard {
 
             let (spikes, mut local, firings, outward) = collect(app);
             cross += outward;
+            hash_firings(&mut hasher, tick, &firings);
             let spikes_total = app.world().resource::<Metrics>().total_spikes;
             write_message(
                 &mut self.stream,
@@ -196,6 +199,7 @@ impl Shard {
         let metrics = *app.world().resource::<Metrics>();
         let tick = app.world().resource::<BrainClock>().tick;
         let neurons = app.world().resource::<IdRegistry>().len() as u32;
+        let result_hash = hasher.finish();
         write_message(
             &mut self.stream,
             &Message::Finished {
@@ -203,6 +207,7 @@ impl Shard {
                 spikes_total: metrics.total_spikes,
                 delivered: metrics.delivered,
                 neurons,
+                result_hash,
             },
         )?;
 
@@ -214,7 +219,21 @@ impl Shard {
             cross,
             elapsed: started.elapsed(),
             compute,
+            result_hash,
         })
+    }
+}
+
+/// 把本 tick 的发放按编号排序后喂进哈希。
+///
+/// 必须先排序：`collect` 遍历 ECS 查询，拿到的顺序由原型布局决定，不是编号序。
+/// 直接把那个顺序喂进去，同一份计算在不同进程上会得到不同的哈希——而结果哈希的
+/// 全部意义就是「同配置、同区间、逐位相同」。
+fn hash_firings(hasher: &mut ResultHasher, tick: u64, firings: &[Firing]) {
+    let mut ids: Vec<u64> = firings.iter().map(|firing| firing.id).collect();
+    ids.sort_unstable();
+    for id in ids {
+        hasher.push(tick, id);
     }
 }
 

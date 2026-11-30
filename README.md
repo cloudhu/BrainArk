@@ -50,6 +50,7 @@ V1 的 3 002 个细胞只有 **2 种**发放模式——它们退化成同一个
 | 模型检视器 | 逐 tick 调度耗时、实体表、组件快照 |
 | 数据集库 | 训练集 / 测试集的本地上传与索引 |
 | 算力账本 | 账户签名、算力凭证、区块哈希链、乐观抽查；**不含共识与网络** |
+| 计量接缝 | 分片边跑边算结果哈希，协调器逐片复核，各片按份额自签凭证并可合计 |
 
 ---
 
@@ -60,13 +61,15 @@ V1 的 3 002 个细胞只有 **2 种**发放模式——它们退化成同一个
 | Crate | 职责 | 依赖 |
 |---|---|---|
 | `brain-ark-core` | 仿真内核：组件、系统、建网、观测。无 UI、无网络 | — |
-| `brain-ark-net` | 跨进程通信：协调器、分片、协议、脉冲序列化 | core |
+| `brain-ark-net` | 跨进程通信：协调器、分片、协议、脉冲序列化、结果哈希 | core, chain |
 | `brain-ark-chain` | 算力账本：账户与签名、算力凭证、区块与抽查验证 | — |
-| `brain-ark-cli` | 无头实验运行器：注入刺激、推进仿真、导出栅格 CSV | core, net |
+| `brain-ark-cli` | 无头实验运行器：注入刺激、推进仿真、导出栅格 CSV、签发与合计凭证 | core, net, chain |
 | `brain-ark-viz` | Bevy + egui 桌面界面与三个模态的判定逻辑 | core |
 
 依赖是单向的：内核不认识网络，也不认识账本。`chain` 刻意不依赖 `core`——
 计量层是唯一接缝，它把一次仿真翻译成一份可验证凭证，账本本身可以独立测试。
+`net` 反过来依赖 `chain` 取那一份结果哈希的定义：同一个概念只能有一处实现，
+两边各写一份是把「签名对不上」变成幽灵故障的最短路径。
 `viz` 与 `net` 互不依赖，两者都能单独使用，这是刻意的，因为它们服务于两种不同的实验。
 
 ### 一个 tick 做什么
@@ -189,14 +192,24 @@ cargo run -p brain-ark-cli --release -- --ticks 50 --stimulus face --scale 1000 
 cargo run -p brain-ark-cli --release -- coordinator --listen 127.0.0.1:7100 --shards 2 --ticks 300
 cargo run -p brain-ark-cli --release -- shard --connect 127.0.0.1:7100 --index 0 --shards 2 --ticks 300
 cargo run -p brain-ark-cli --release -- shard --connect 127.0.0.1:7100 --index 1 --shards 2 --ticks 300
+
+# 签发算力凭证：分片会用输出目录下的 shard-N.key 各自签名（不存在则新建）
+BRAIN_ARK_ACCOUNT=output/wallets cargo run -p brain-ark-cli --release -- shard \
+    --connect 127.0.0.1:7100 --index 0 --shards 2 --ticks 300
+
+# 合计各片凭证（逐个验签，核对配置、区间与份额号后相加）
+cargo run -p brain-ark-cli --release -- receipts output/shard-0.receipt output/shard-1.receipt
 ```
+
+`--account 路径` 与环境变量 `BRAIN_ARK_ACCOUNT` 等价；给目录时各分片各用一份密钥。
+`dist.bat` 用的是环境变量，因此不需要给它加参数。
 
 ### 提交前必须过的三道门禁
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace          # 当前 97 项
+cargo test --workspace          # 当前 158 项
 ```
 
 CI 尚未接入，三项都由本地负责。**不接受"测试在我机器上是过的"这类说法**——
@@ -252,7 +265,8 @@ PR 请说明三件事：**改了什么、为什么这么改、怎么验证的**�
 "多区域振荡与相位耦合"这些更远的议题。
 
 **并行的一条线：算力账本。** 设计见 [`docs/design/token-economy.md`](docs/design/token-economy.md)。
-账户、算力凭证、账本与抽查验证已实现并可测试（46 项用例），但**共识与网络没有做**——
+账户、算力凭证、账本与抽查验证已实现并可测试（59 项用例），分布式运行结束会自动
+产出按份额签名的凭证，协调器逐片复核结果哈希。但**共识与网络没有做**——
 那部分要等有真实的多人部署场景才有验证意义。文档里也写明了三条需求的可行性分级：
 按算力记账可做，"超脑创富后回购"是经济假设，跨公网共享同一 tick 时钟在物理上不成立。
 
@@ -271,6 +285,7 @@ PR 请说明三件事：**改了什么、为什么这么改、怎么验证的**�
 | `eligibility` 恒为 1.0 | 字段在、机制空 | 三因子可塑性未生效 |
 | 分布式比单机慢 | 2 片 0.60 vs 单机 0.41 ms/tick | 收益要到单机装不下的规模才出现 |
 | 账本无共识与网络 | 单写入者，凭证需离线提交 | 只能单机或内网试点，不能直接多方部署 |
+| 凭证不是工作量的证明 | 只证明该地址签了某个结果 | 少报份额只能靠抽样重算识破，没有重算时凭证等同白条 |
 
 ### 版本
 

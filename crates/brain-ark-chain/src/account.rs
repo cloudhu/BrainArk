@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
-use crate::encode::{Encode, put_fixed};
+use crate::encode::{Decode, Decoder, Encode, put_fixed};
 use crate::error::ChainError;
 
 /// 地址长度（字节）。20 字节 = 160 位，碰撞概率在可预见规模下可忽略。
@@ -79,6 +79,12 @@ impl AccountId {
 impl Encode for AccountId {
     fn encode_into(&self, out: &mut Vec<u8>) {
         put_fixed(out, &self.0);
+    }
+}
+
+impl Decode for AccountId {
+    fn decode_from(decoder: &mut Decoder<'_>) -> Result<Self, ChainError> {
+        Ok(Self(decoder.fixed::<ADDRESS_LEN>()?))
     }
 }
 

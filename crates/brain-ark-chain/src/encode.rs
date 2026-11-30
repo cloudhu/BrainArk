@@ -57,6 +57,148 @@ pub trait Encode {
     }
 }
 
+/// 按 [`Encode`] 的规则把字节读回来。
+///
+/// 有了它，编码规则才有对外承诺的意义：写下的字节要能被别的进程读回同一份结构。
+/// 只写不读的编码只是内部细节，不能当作交换格式。
+pub trait Decode: Sized {
+    /// 按写入顺序取出各字段。
+    ///
+    /// # Errors
+    ///
+    /// 缓冲不足或判别式非法时返回 [`crate::error::ChainError::BadEncoding`]。
+    fn decode_from(decoder: &mut Decoder<'_>) -> Result<Self, crate::error::ChainError>;
+}
+
+/// [`Encode`] 的反向操作。
+///
+/// 读取后必须调用 [`Decoder::finish`]：不检查剩余字节的话，攻击者可以在合法字节
+/// 后面追加内容，得到「哈希不同但解析成同一结构」的两份串——同一份凭证会因此
+/// 有两个身份。
+pub struct Decoder<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Decoder<'a> {
+    /// 在给定缓冲上从头开始读。
+    #[must_use]
+    pub fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    /// 读一个字节。
+    ///
+    /// # Errors
+    ///
+    /// 缓冲不足时返回错误。
+    pub fn u8(&mut self) -> Result<u8, crate::error::ChainError> {
+        Ok(self.take(1)?[0])
+    }
+
+    /// 读一个小端 `u32`。
+    ///
+    /// # Errors
+    ///
+    /// 缓冲不足时返回错误。
+    pub fn u32(&mut self) -> Result<u32, crate::error::ChainError> {
+        let mut bytes = [0_u8; 4];
+        bytes.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(bytes))
+    }
+
+    /// 读一个小端 `u64`。
+    ///
+    /// # Errors
+    ///
+    /// 缓冲不足时返回错误。
+    pub fn u64(&mut self) -> Result<u64, crate::error::ChainError> {
+        let mut bytes = [0_u8; 8];
+        bytes.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
+    /// 读一段定长字节。
+    ///
+    /// # Errors
+    ///
+    /// 缓冲不足时返回错误。
+    pub fn fixed<const N: usize>(&mut self) -> Result<[u8; N], crate::error::ChainError> {
+        let mut out = [0_u8; N];
+        out.copy_from_slice(self.take(N)?);
+        Ok(out)
+    }
+
+    /// 确认缓冲已被恰好读完。
+    ///
+    /// # Errors
+    ///
+    /// 仍有剩余字节时返回错误。
+    pub fn finish(&self) -> Result<(), crate::error::ChainError> {
+        if self.pos == self.buf.len() {
+            Ok(())
+        } else {
+            Err(crate::error::ChainError::BadEncoding)
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Result<&'a [u8], crate::error::ChainError> {
+        let end = self
+            .pos
+            .checked_add(count)
+            .ok_or(crate::error::ChainError::BadEncoding)?;
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or(crate::error::ChainError::BadEncoding)?;
+        self.pos = end;
+        Ok(slice)
+    }
+}
+
+/// 十六进制小写表示。
+///
+/// 哈希与凭证要靠它落到命令行和日志里。用十六进制而不是 base64，是因为它不需要
+/// 依赖、肉眼可辨大小写，而且复制粘贴时不会被自动换行吞掉字符。
+#[must_use]
+pub fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// 解析十六进制串，大小写均可。
+///
+/// # Errors
+///
+/// 字符数为奇数或含非十六进制字符时返回 [`crate::error::ChainError::BadHex`]。
+pub fn from_hex(text: &str) -> Result<Vec<u8>, crate::error::ChainError> {
+    let raw = text.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return Err(crate::error::ChainError::BadHex);
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.as_chunks::<2>().0 {
+        let high = nibble(pair[0])?;
+        let low = nibble(pair[1])?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+fn nibble(byte: u8) -> Result<u8, crate::error::ChainError> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(crate::error::ChainError::BadHex),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

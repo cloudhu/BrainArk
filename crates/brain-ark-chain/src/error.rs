@@ -65,8 +65,27 @@ pub enum ChainError {
     },
     /// 数值运算溢出。
     Overflow,
+    /// 规范字节无法解析回结构。
+    ///
+    /// 截断、长度不符、或尾部有余料都归到这里。尾部余料必须拒绝：否则同一份凭证
+    /// 会有两个字节表示、两个哈希，而它们指向同一笔清算。
+    BadEncoding,
     /// 参数超出允许范围。
     InvalidParameter(&'static str),
+    /// 合计中出现同一份额号两次。
+    ///
+    /// 两片算的是同一批神经元，合计时把它们相加等于凭空多算一份算力。
+    DuplicateShare(u32),
+    /// 合计的份额不全。
+    ///
+    /// 少一片就让整轮合计作废，而不是按已有份额付——否则「漏报最贵那片」
+    /// 会成为降低被抽查面的手段。
+    IncompleteShares {
+        /// 凭证声明的份额总数。
+        expected: u32,
+        /// 实际收到的份数。
+        got: u32,
+    },
 }
 
 impl fmt::Display for ChainError {
@@ -94,7 +113,12 @@ impl fmt::Display for ChainError {
                 write!(f, "奖励金额不符：协议算出 {expected}，交易声明 {got}")
             }
             Self::Overflow => write!(f, "数值溢出"),
+            Self::BadEncoding => write!(f, "规范字节无法解析"),
             Self::InvalidParameter(name) => write!(f, "参数超出允许范围：{name}"),
+            Self::DuplicateShare(index) => write!(f, "份额 {index} 在合计中出现了两次"),
+            Self::IncompleteShares { expected, got } => {
+                write!(f, "份额不全：应有 {expected} 片，收到 {got} 片")
+            }
         }
     }
 }
