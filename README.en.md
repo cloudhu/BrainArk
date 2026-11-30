@@ -306,5 +306,5 @@ which is fixed once published.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). (The `Cargo.toml` metadata declares `MIT OR Apache-2.0`, but the
-repository currently ships only the MIT text.)
+Dual-licensed under `MIT OR Apache-2.0`, at your option. See [LICENSE](LICENSE) and
+[LICENSE-APACHE](LICENSE-APACHE).

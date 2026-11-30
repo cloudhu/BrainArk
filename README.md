@@ -271,5 +271,5 @@ PR 请说明三件事：**改了什么、为什么这么改、怎么验证的**�
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。（`Cargo.toml` 中的元数据为 `MIT OR Apache-2.0`，
-仓库目前只附 MIT 全文。）
+双许可 `MIT OR Apache-2.0`，由使用者任选其一。全文见 [LICENSE](LICENSE) 与
+[LICENSE-APACHE](LICENSE-APACHE)。
